@@ -29,7 +29,7 @@ function ClearDataCache() {
 /**
  * Processes a single row in memory: fetches API tracking, updates country, and calculates ETA
  */
-function ProcessShipmentRow(rowValues, headerMap, fullData) {
+function ProcessShipmentRow(rowValues, headerMap, fullData, fetchedDetail, etaHistoryCache) {
   var idCol = headerMap["运单号"];
   var typeCol = headerMap["种类"];
   var recCol = headerMap["已到货"];
@@ -48,7 +48,7 @@ function ProcessShipmentRow(rowValues, headerMap, fullData) {
 
   if (!transId) return;
 
-  var detail = GetDetail(transId);
+  var detail = fetchedDetail || GetDetail(transId);
 
   if (detail.error !== "") {
     if (errCol !== undefined) rowValues[errCol] = detail.error;
@@ -76,7 +76,7 @@ function ProcessShipmentRow(rowValues, headerMap, fullData) {
         if (lines.length > 0) {
           var parsed = ParseLogLine(lines[0]);
           if (parsed && parsed.status.toUpperCase().indexOf("DELIVERED") === -1) {
-            var result = CalculateETA(transType, lines, detail.country, fullData, headerMap);
+            var result = CalculateETA(transType, lines, detail.country, fullData, headerMap, etaHistoryCache);
             if (result) {
               hasETA = true;
               if (lastTrackCol !== undefined) {
@@ -113,7 +113,8 @@ function UpdateTransportationDetails() {
 
   if (idCol === undefined || recCol === undefined) return;
 
-  var hasModified = false;
+  var eligibleRows = [];
+  var etaHistoryCache = {};
 
   for (var i = 1; i < dataValues.length; i++) {
     var row = dataValues[i];
@@ -121,8 +122,46 @@ function UpdateTransportationDetails() {
     var isReceived = row[recCol] === true || String(row[recCol]).toUpperCase() === "TRUE";
 
     if (transId && !isReceived) {
-      ProcessShipmentRow(row, headerMap, dataValues);
-      hasModified = true;
+      var trackingId = String(transId).trim();
+      if (trackingId) {
+        eligibleRows.push({
+          row: row,
+          transId: trackingId
+        });
+      }
+    }
+  }
+
+  var hasModified = eligibleRows.length > 0;
+  var batchSize = 50;
+  for (var start = 0; start < eligibleRows.length; start += batchSize) {
+    var batch = eligibleRows.slice(start, start + batchSize);
+    var requests = batch.map(function(entry) {
+      return {
+        url: "http://47.103.28.217/public/v1/ordeSearch/trackInfoList?number=" + encodeURIComponent(entry.transId),
+        muteHttpExceptions: true
+      };
+    });
+
+    var responses;
+    try {
+      responses = UrlFetchApp.fetchAll(requests);
+    } catch (ex) {
+      // Preserve the per-shipment error handling if a parallel batch itself fails.
+      for (var f = 0; f < batch.length; f++) {
+        ProcessShipmentRow(batch[f].row, headerMap, dataValues, GetDetail(batch[f].transId), etaHistoryCache);
+      }
+      continue;
+    }
+
+    for (var j = 0; j < batch.length; j++) {
+      var detail;
+      try {
+        detail = GetDetailFromResponse(batch[j].transId, responses[j]);
+      } catch (ex) {
+        detail = { error: "Error: " + ex.message };
+      }
+      ProcessShipmentRow(batch[j].row, headerMap, dataValues, detail, etaHistoryCache);
     }
   }
 
@@ -136,7 +175,7 @@ function UpdateTransportationDetails() {
 /**
  * ETA Engine with optimized single-pass pre-indexing, 1-year cutoff, and line-by-line cascading fallback
  */
-function CalculateETA(currentType, currentLogLines, currentCountry, fullData, headerMap) {
+function CalculateETA(currentType, currentLogLines, currentCountry, fullData, headerMap, historyCache) {
   if (!currentType || !currentLogLines || currentLogLines.length === 0) return null;
 
   fullData = fullData || GetData();
@@ -158,54 +197,58 @@ function CalculateETA(currentType, currentLogLines, currentCountry, fullData, he
   var oneYearAgo = new Date();
   oneYearAgo.setFullYear(oneYearAgo.getFullYear() - 1);
 
-  // Pre-parse and index delivered historical shipments matching category & country
-  var matchedHistories = [];
-  for (var i = 1; i < fullData.length; i++) {
-    var row = fullData[i];
-    var isDelivered = row[receivedCol] === true || String(row[receivedCol]).toUpperCase() === "TRUE";
-    var histTypePrefix = String(row[typeCol]).substring(0, 2);
-    var histCountry = countryCol !== undefined ? NormalizeCountry(row[countryCol]) : "";
+  var cacheKey = JSON.stringify([targetTypePrefix, targetCountry]);
+  var matchedHistories = historyCache && historyCache[cacheKey];
+  if (!matchedHistories) {
+    // Reuse parsed history when multiple active shipments share a type and country.
+    matchedHistories = [];
+    for (var i = 1; i < fullData.length; i++) {
+      var row = fullData[i];
+      var isDelivered = row[receivedCol] === true || String(row[receivedCol]).toUpperCase() === "TRUE";
+      var histTypePrefix = String(row[typeCol]).substring(0, 2);
+      var histCountry = countryCol !== undefined ? NormalizeCountry(row[countryCol]) : "";
 
-    var countryMatches = !targetCountry || !histCountry || (histCountry === targetCountry);
+      var countryMatches = !targetCountry || !histCountry || (histCountry === targetCountry);
 
-    if (isDelivered && histTypePrefix === targetTypePrefix && countryMatches) {
-      var histLog = row[logCol];
-      if (!histLog) continue;
+      if (isDelivered && histTypePrefix === targetTypePrefix && countryMatches) {
+        var histLog = row[logCol];
+        if (!histLog) continue;
 
-      var histLines = String(histLog).split('\n');
-      var delDate = null, delLine = "";
-      var events = [];
+        var histLines = String(histLog).split('\n');
+        var delDate = null, delLine = "";
+        var events = [];
 
-      for (var j = 0; j < histLines.length; j++) {
-        var parsed = ParseLogLine(histLines[j]);
-        if (!parsed) continue;
+        for (var j = 0; j < histLines.length; j++) {
+          var parsed = ParseLogLine(histLines[j]);
+          if (!parsed) continue;
 
-        if (!delDate && (parsed.status.toUpperCase().indexOf("DELIVERED") >= 0 || parsed.status === "已签收")) {
-          delDate = new Date(parsed.time.replace(/-/g, "/"));
-          delLine = histLines[j];
-        }
-        events.push({ time: new Date(parsed.time.replace(/-/g, "/")), status: parsed.status, line: histLines[j] });
-      }
-
-      // ONLY include this historical record if it was delivered within the last 1 year
-      if (delDate && delDate.getTime() >= oneYearAgo.getTime()) {
-        var rawShipDate = shipDateCol !== undefined ? row[shipDateCol] : "";
-        var formattedShipDate = "";
-        if (rawShipDate instanceof Date) {
-          formattedShipDate = Utilities.formatDate(rawShipDate, Session.getScriptTimeZone(), "yyyy-MM-dd");
-        } else if (rawShipDate) {
-          formattedShipDate = String(rawShipDate).substring(0, 10);
+          if (!delDate && (parsed.status.toUpperCase().indexOf("DELIVERED") >= 0 || parsed.status === "已签收")) {
+            delDate = new Date(parsed.time.replace(/-/g, "/"));
+            delLine = histLines[j];
+          }
+          events.push({ time: new Date(parsed.time.replace(/-/g, "/")), status: parsed.status, line: histLines[j] });
         }
 
-        matchedHistories.push({
-          id: row[idCol],
-          shipDate: formattedShipDate || "未知发货日",
-          delDate: delDate,
-          delLine: delLine,
-          events: events
-        });
+        if (delDate && delDate.getTime() >= oneYearAgo.getTime()) {
+          var rawShipDate = shipDateCol !== undefined ? row[shipDateCol] : "";
+          var formattedShipDate = "";
+          if (rawShipDate instanceof Date) {
+            formattedShipDate = Utilities.formatDate(rawShipDate, Session.getScriptTimeZone(), "yyyy-MM-dd");
+          } else if (rawShipDate) {
+            formattedShipDate = String(rawShipDate).substring(0, 10);
+          }
+
+          matchedHistories.push({
+            id: row[idCol],
+            shipDate: formattedShipDate || "未知发货日",
+            delDate: delDate,
+            delLine: delLine,
+            events: events
+          });
+        }
       }
     }
+    if (historyCache) historyCache[cacheKey] = matchedHistories;
   }
 
   if (matchedHistories.length === 0) return null;
@@ -338,38 +381,47 @@ function CalculateETA(currentType, currentLogLines, currentCountry, fullData, he
 function GetDetail(transId) {
   Logger.log("Process transId: " + transId);
   try {
-    var response = UrlFetchApp.fetch("http://47.103.28.217/public/v1/ordeSearch/trackInfoList?number=" + transId).getContentText();
-    var detail = JSON.parse(response);
-
-    if (detail.rows && detail.rows.length > 0) {
-      var row = detail.rows[0];
-      var events = row.trackEventsList || [];
-      
-      // Force sort descending by time (Newest First)
-      events.sort(function(a, b) {
-        var timeA = new Date((a.createTime || "").replace(/-/g, "/")).getTime() || 0;
-        var timeB = new Date((b.createTime || "").replace(/-/g, "/")).getTime() || 0;
-        return timeB - timeA;
-      });
-
-      var eventLog = "";
-      for (var e = 0; e < events.length; e++) {
-        if (eventLog !== "") eventLog += "\n";
-        eventLog += events[e].createTime + (events[e].location === "" ? "" : ("\t" + events[e].location)) + "\t" + events[e].description;
-      }
-
-      return {
-        error: "",
-        country: row.country,
-        lastTrackingInfo: row.lastTrackInfo,
-        eventLog: eventLog
-      };
-    }
-
-    return GetTrainDetail(transId);
+    var response = UrlFetchApp.fetch("http://47.103.28.217/public/v1/ordeSearch/trackInfoList?number=" + encodeURIComponent(transId), {
+      muteHttpExceptions: true
+    });
+    return GetDetailFromResponse(transId, response);
   } catch (ex) {
     return { error: "Error: " + ex.message };
   }
+}
+
+function GetDetailFromResponse(transId, response) {
+  if (response.getResponseCode() >= 400) {
+    return { error: "Error: HTTP " + response.getResponseCode() };
+  }
+  var detail = JSON.parse(response.getContentText());
+
+  if (detail.rows && detail.rows.length > 0) {
+    var row = detail.rows[0];
+    var events = row.trackEventsList || [];
+
+    // Force sort descending by time (Newest First)
+    events.sort(function(a, b) {
+      var timeA = new Date((a.createTime || "").replace(/-/g, "/")).getTime() || 0;
+      var timeB = new Date((b.createTime || "").replace(/-/g, "/")).getTime() || 0;
+      return timeB - timeA;
+    });
+
+    var eventLog = "";
+    for (var e = 0; e < events.length; e++) {
+      if (eventLog !== "") eventLog += "\n";
+      eventLog += events[e].createTime + (events[e].location === "" ? "" : ("\t" + events[e].location)) + "\t" + events[e].description;
+    }
+
+    return {
+      error: "",
+      country: row.country,
+      lastTrackingInfo: row.lastTrackInfo,
+      eventLog: eventLog
+    };
+  }
+
+  return GetTrainDetail(transId);
 }
 
 function GetTrainDetail(transId) {
