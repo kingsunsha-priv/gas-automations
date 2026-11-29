@@ -43,15 +43,147 @@ const TournamentEntrySync = {
     );
   },
 
+  getMessageBody(message, bodyCache) {
+    if (!bodyCache) return message.getBody();
+    if (!bodyCache.has(message)) {
+      bodyCache.set(message, message.getBody());
+    }
+    return bodyCache.get(message);
+  },
+
+  createGmailMessage(apiMessage) {
+    const payload = apiMessage.payload || {};
+    const subjectHeader = (payload.headers || []).find(
+      (header) => String(header.name || '').toLowerCase() === 'subject'
+    );
+    const subject = subjectHeader ? subjectHeader.value : '';
+    const date = new Date(Number(apiMessage.internalDate));
+    let htmlBody;
+
+    return {
+      getId: () => apiMessage.id,
+      getDate: () => date,
+      getSubject: () => subject,
+      getBody: () => {
+        if (htmlBody === undefined) {
+          htmlBody = this.getHtmlBody(payload);
+          if (!htmlBody) {
+            throw new Error(`No HTML body found for Gmail message ${apiMessage.id}`);
+          }
+        }
+        return htmlBody;
+      },
+    };
+  },
+
+  getHtmlBody(payload) {
+    if (!payload) return '';
+    if (payload.mimeType === 'text/html' && payload.body && payload.body.data) {
+      return Utilities.newBlob(Utilities.base64DecodeWebSafe(payload.body.data)).getDataAsString('UTF-8');
+    }
+
+    const parts = payload.parts || [];
+    for (let i = 0; i < parts.length; i++) {
+      const html = this.getHtmlBody(parts[i]);
+      if (html) return html;
+    }
+    return '';
+  },
+
+  fetchGmailThreadsInBatch(threads) {
+    const requestBoundary = `batch_${Utilities.getUuid().replace(/-/g, '')}`;
+    const requestParts = threads.map((thread, index) => [
+      `--${requestBoundary}`,
+      'Content-Type: application/http',
+      `Content-ID: <thread-${index}>`,
+      '',
+      `GET /gmail/v1/users/me/threads/${encodeURIComponent(thread.getId())}?format=full HTTP/1.1`,
+      '',
+    ].join('\r\n'));
+    requestParts.push(`--${requestBoundary}--`);
+
+    const response = UrlFetchApp.fetch('https://www.googleapis.com/batch/gmail/v1', {
+      method: 'post',
+      contentType: `multipart/mixed; boundary=${requestBoundary}`,
+      headers: {
+        Authorization: `Bearer ${ScriptApp.getOAuthToken()}`,
+      },
+      payload: requestParts.join('\r\n'),
+      muteHttpExceptions: true,
+    });
+
+    const responseCode = response.getResponseCode();
+    const responseText = response.getContentText();
+    if (responseCode < 200 || responseCode >= 300) {
+      throw new Error(`Gmail API batch failed (HTTP ${responseCode}): ${responseText.slice(0, 500)}`);
+    }
+
+    const responseHeaders = response.getHeaders();
+    const contentTypeKey = Object.keys(responseHeaders).find((key) => key.toLowerCase() === 'content-type');
+    const contentType = contentTypeKey ? responseHeaders[contentTypeKey] : '';
+    const boundaryMatch = String(contentType).match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
+    if (!boundaryMatch) {
+      throw new Error('Gmail API batch response did not include a multipart boundary.');
+    }
+
+    const responseBoundary = boundaryMatch[1] || boundaryMatch[2];
+    const threadsByIndex = new Array(threads.length);
+    const responseParts = responseText.split(`--${responseBoundary}`);
+    for (let i = 0; i < responseParts.length; i++) {
+      const part = responseParts[i];
+      const contentIdMatch = part.match(/Content-ID:\s*<([^>]+)>/i);
+      if (!contentIdMatch) continue;
+
+      const indexMatch = contentIdMatch[1].match(/(?:response-)?thread-(\d+)$/i);
+      if (!indexMatch) {
+        throw new Error(`Unexpected Gmail API batch response ID: ${contentIdMatch[1]}`);
+      }
+
+      const index = Number(indexMatch[1]);
+      const statusMatch = part.match(/HTTP\/1\.[01]\s+(\d{3})/i);
+      const statusCode = statusMatch ? Number(statusMatch[1]) : 0;
+      const statusIndex = statusMatch ? statusMatch.index : -1;
+      const crlfBodyStart = statusIndex >= 0 ? part.indexOf('\r\n\r\n', statusIndex) : -1;
+      const lfBodyStart = statusIndex >= 0 ? part.indexOf('\n\n', statusIndex) : -1;
+      const bodyStart = crlfBodyStart >= 0 ? crlfBodyStart + 4 : lfBodyStart + 2;
+      const body = bodyStart >= 2 ? part.substring(bodyStart).trim() : '';
+
+      if (statusCode < 200 || statusCode >= 300) {
+        throw new Error(`Gmail API thread fetch failed (HTTP ${statusCode}): ${body.slice(0, 500)}`);
+      }
+      if (index >= threadsByIndex.length || !body) {
+        throw new Error(`Invalid Gmail API batch response for thread index ${index}.`);
+      }
+
+      try {
+        threadsByIndex[index] = JSON.parse(body);
+      } catch (ex) {
+        throw new Error(`Could not parse Gmail API response for thread index ${index}: ${ex.message}`);
+      }
+    }
+
+    return threadsByIndex.map((threadData, index) => {
+      if (!threadData || !Array.isArray(threadData.messages)) {
+        throw new Error(`Gmail API batch response is missing thread index ${index}.`);
+      }
+      return threadData.messages.map((message) => this.createGmailMessage(message));
+    });
+  },
+
   /**
    * Orchestrates Gmail fetching, full snapshot parsing, doubles status patching,
    * and Google Sheet updates.
    */
   run() {
-    const groupedMessages = this.fetchMessagesByTournament();
+     const runStartedAt = Date.now();
+     const gmailStartedAt = Date.now();
+    const messageBodyCache = new WeakMap();
+    const groupedMessages = this.fetchMessagesByTournament(messageBodyCache);
+     Logger.log(`[perf] Gmail search/grouping: ${Date.now() - gmailStartedAt} ms`);
 
     if (groupedMessages.size === 0) {
       Logger.log('No matching Badminton Sweden confirmation or doubles status emails found.');
+       Logger.log(`[perf] Total sync: ${Date.now() - runStartedAt} ms`);
       return;
     }
 
@@ -76,10 +208,13 @@ const TournamentEntrySync = {
       'Email Timestamp',
     ];
 
+    const sheetReadStartedAt = Date.now();
     const sheet = this.getOrCreateSheet(this.SHEET_NAME, headers);
     const existingData = sheet.getDataRange().getValues();
     const existingTimestamps = this.getExistingTimestampMap(existingData, 0, headers.length - 1);
+    Logger.log(`[perf] Sheet read/setup: ${Date.now() - sheetReadStartedAt} ms`);
 
+    const planningStartedAt = Date.now();
     // Force a clean rewrite if any legacy non-GUID rows exist
     const hasInvalidIdRows = existingData
       .slice(1)
@@ -119,10 +254,16 @@ const TournamentEntrySync = {
 
     if (tournamentsToProcess.length === 0) {
       Logger.log('Tournament Entries sheet is already up to date.');
+      Logger.log(`[perf] Change detection: ${Date.now() - planningStartedAt} ms`);
+      Logger.log(`[perf] Total sync: ${Date.now() - runStartedAt} ms`);
       return;
     }
 
-    this.syncEntriesSheet(sheet, headers, existingData, tournamentsToProcess);
+    Logger.log(`[perf] Change detection: ${Date.now() - planningStartedAt} ms`);
+    const sheetSyncStartedAt = Date.now();
+    this.syncEntriesSheet(sheet, headers, existingData, tournamentsToProcess, messageBodyCache);
+    Logger.log(`[perf] Parse/sheet sync: ${Date.now() - sheetSyncStartedAt} ms`);
+    Logger.log(`[perf] Total sync: ${Date.now() - runStartedAt} ms`);
   },
 
   /**
@@ -131,12 +272,29 @@ const TournamentEntrySync = {
    *  2) Doubles pair status updates ("Status update for one of your doubles pairs")
    * Groups them by Tournament GUID.
    */
-fetchMessagesByTournament() {
+  fetchMessagesByTournament(messageBodyCache) {
     const query = `from:notifications@tournamentsoftware.com (subject:"bekräftelse av anmälan till" OR subject:"Status update for one of your doubles pairs") newer_than:${this.lookbackDays}d`;
+    const searchStartedAt = Date.now();
     const threads = GmailApp.search(query, 0, this.MAX_THREADS);
-    const byTournament = new Map();
+    Logger.log(`[perf] Gmail search: ${Date.now() - searchStartedAt} ms (${threads.length} threads)`);
 
     const cache = CacheService.getScriptCache();
+    const retrievalStartedAt = Date.now();
+    let retrievalMethod = 'Gmail API batch';
+    let messagesByThread = [];
+    if (threads.length) {
+      try {
+        messagesByThread = this.fetchGmailThreadsInBatch(threads);
+      } catch (ex) {
+        retrievalMethod = 'GmailApp fallback';
+        Logger.log(`[warn] Gmail API batch failed; using GmailApp retrieval: ${ex.message}`);
+        messagesByThread = GmailApp.getMessagesForThreads(threads);
+      }
+    }
+    const messageCount = messagesByThread.reduce((count, messages) => count + messages.length, 0);
+    Logger.log(`[perf] Gmail retrieval (${retrievalMethod}): ${Date.now() - retrievalStartedAt} ms (${messageCount} messages)`);
+    const byTournament = new Map();
+
     let msgMeta = {};
     try {
       const rawMeta = cache.get(this.MSG_META_CACHE_KEY);
@@ -150,8 +308,8 @@ fetchMessagesByTournament() {
     todayStart.setHours(0, 0, 0, 0);
     const todayMs = todayStart.getTime();
 
-    threads.forEach((thread) => {
-      const messages = thread.getMessages();
+    const processingStartedAt = Date.now();
+    messagesByThread.forEach((messages) => {
       messages.forEach((msg) => {
         const msgId = msg.getId();
         const msgDate = msg.getDate();
@@ -160,7 +318,8 @@ fetchMessagesByTournament() {
 
         let info = msgMeta[msgId];
         if (!info || !this.isGuid(info.tournamentId)) {
-          const cleanHtml = msg.getBody().replace(/data:image\/[^;]+;base64,[A-Za-z0-9+/=]+/gi, '');
+          const cleanHtml = this.getMessageBody(msg, messageBodyCache)
+            .replace(/data:image\/[^;]+;base64,[A-Za-z0-9+/=]+/gi, '');
           const tournamentId = this.extractTournamentId(cleanHtml, subject);
 
           const $ = Cheerio.load(cleanHtml);
@@ -199,6 +358,7 @@ fetchMessagesByTournament() {
         }
       });
     });
+    Logger.log(`[perf] Gmail message processing/grouping: ${Date.now() - processingStartedAt} ms`);
 
     if (metaChanged) {
       try {
@@ -253,8 +413,8 @@ fetchMessagesByTournament() {
   /**
    * Parses a "Status update for one of your doubles pairs" email.
    */
-  parseDoublesStatusEmail(message, tournamentId) {
-    const html = message.getBody();
+  parseDoublesStatusEmail(message, tournamentId, messageBodyCache) {
+    const html = this.getMessageBody(message, messageBodyCache);
     const emailDate = message.getDate();
     const $ = Cheerio.load(html);
 
@@ -331,8 +491,8 @@ fetchMessagesByTournament() {
   /**
    * Parses both confirmed and withdrawn ("Inaktivera") entries from a full confirmation email.
    */
-  parseConfirmationEmail(message, tournamentId) {
-    const html = message.getBody();
+  parseConfirmationEmail(message, tournamentId, messageBodyCache) {
+    const html = this.getMessageBody(message, messageBodyCache);
     const emailDate = message.getDate();
     const $ = Cheerio.load(html);
 
@@ -527,7 +687,7 @@ fetchMessagesByTournament() {
   /**
    * Syncs confirmed, withdrawn, and doubles-status-patched entries into one sheet.
    */
-  syncEntriesSheet(sheet, headers, existingData, tournamentsToProcess) {
+  syncEntriesSheet(sheet, headers, existingData, tournamentsToProcess, messageBodyCache) {
     const tournamentsBeingUpdated = new Set(tournamentsToProcess.map((t) => t.tournamentId));
     const rebuiltRows = [];
 
@@ -536,7 +696,11 @@ fetchMessagesByTournament() {
 
       if (item.latestSnapshot) {
         // Start from the latest full confirmation email snapshot
-        const parsed = this.parseConfirmationEmail(item.latestSnapshot.message, item.tournamentId);
+        const parsed = this.parseConfirmationEmail(
+          item.latestSnapshot.message,
+          item.tournamentId,
+          messageBodyCache
+        );
         tournamentRows = parsed.entries.map((e) => [
           parsed.tournamentId,
           parsed.tournamentName,
@@ -571,7 +735,7 @@ fetchMessagesByTournament() {
 
       // Apply any newer doubles pair status updates chronologically
       item.relevantDoublesUpdates.forEach((u) => {
-        const parsedUpdate = this.parseDoublesStatusEmail(u.message, item.tournamentId);
+        const parsedUpdate = this.parseDoublesStatusEmail(u.message, item.tournamentId, messageBodyCache);
         this.applyDoublesUpdateToRows(tournamentRows, parsedUpdate);
         Logger.log(
           `Applied doubles update "${parsedUpdate.tournamentName}" [${parsedUpdate.klass}] ${parsedUpdate.player1.name} / ${parsedUpdate.player2.name} -> ${parsedUpdate.status}`
