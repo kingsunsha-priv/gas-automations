@@ -18,7 +18,7 @@ const MONTH_MAP = {
 
 function readTournaments() {
   structedTournaments = [];
-  var data = App.tournamentsSheet.getDataRange().getValues();
+  var data = App.getSheet("Tournaments").getDataRange().getValues();
   for (var r = 3; r < data.length; r++) {
     var tournament = {
       Year: data[r][0],
@@ -103,27 +103,6 @@ function splitDates(yearMonth, input) {
   }
 }
 
-function getCellValue(cell) {
-  var subTables = cell.getChildren("table", App.htmlns);
-  if (subTables.length === 0) {
-    return cell.getValue();
-  } else {
-    var val = "";
-    var subRows = subTables[0].getChildren("tr", App.htmlns);
-    for (var sr in subRows) {
-      var subCells = subRows[sr].getChildren("td", App.htmlns);
-      if (sr > 0) {
-        // Note: Assumes subCells and sc are handled correctly in your broader logic
-        val += getCellValue(subCells[0]) + "\n"; 
-      }
-      for (var sc in subCells) {
-        val += getCellValue(subCells[sc]) + "\t";
-      }
-    }
-    return val;
-  }
-}
-
 function iterateDKTable($) {
   var tournaments = [];
   var yearMonth;
@@ -175,11 +154,15 @@ function GetDKCallbackContext() {
 
 function getSeasonPlanFromDK2() {
   var tournaments = [];
+  var calendarSettings = App.forModule("calendar");
+  var seasonsSetting = calendarSettings.get("seasons");
+  var seasons = Array.isArray(seasonsSetting) ? seasonsSetting : [seasonsSetting];
+  var callbackContext = seasons.length ? GetDKCallbackContext() : null;
 
-  for (var season in App.seasons) {
+  for (var season in seasons) {
     var formData = {
-      "callbackcontextkey": GetDKCallbackContext(),
-      "seasonid": App.seasons[season],
+      "callbackcontextkey": callbackContext,
+      "seasonid": seasons[season],
       "regionids": null,
       "agegroupids": ["6", "6"],
       "classids": ["1", "2"],
@@ -197,7 +180,7 @@ function getSeasonPlanFromDK2() {
       "muteHttpExceptions": true
     };
 
-    var response = UrlFetchApp.fetch(App.event_url_dk, options);
+    var response = UrlFetchApp.fetch(calendarSettings.get("dk_url"), options);
     if (response.getResponseCode() !== 200) {
       Logger.log(response.getContentText());
       throw new Error("Failed to fetch from BadmintonPlayer.dk");
@@ -230,7 +213,11 @@ function iterateSETable($) {
 
 function getTournamentCalendarFromSE() {
   var tournaments = [];
-  var contentText = UrlFetchApp.fetch(App.event_url_se, {}).getContentText("ISO-8859-1");
+  var calendarSettings = App.forModule("calendar");
+  var eventUrl = calendarSettings.get("se_url")
+    + "&modsdate=" + formatDate(calendarSettings.get("start_date"))
+    + "&modedate=" + formatDate(calendarSettings.get("end_date"));
+  var contentText = UrlFetchApp.fetch(eventUrl, {}).getContentText("ISO-8859-1");
   var $ = Cheerio.load(contentText);
   var rows = iterateSETable($);
   var yearMonth;
@@ -252,18 +239,10 @@ function getTournamentCalendarFromSE() {
 }
 
 function getOtherActivities() {
-  var data = App.otherActivitiesSheet.getDataRange().getValues();
+  var data = App.getSheet("OtherActivities").getDataRange().getValues();
   // Simply slice the array directly rather than double-looping cell by cell
   var tournaments = data.slice(2);
   Logger.log("Get Other Activities. Total: " + tournaments.length);
-  return tournaments;
-}
-
-// Placeholder for the BWF scraper mentioned in the prompt
-function getTournamentsFromBWF() {
-  var tournaments = [];
-  // Insert BWF UrlFetchApp and HTML/JSON parsing logic here
-  Logger.log("Get calendar from BWF. Total: " + tournaments.length);
   return tournaments;
 }
 
@@ -294,14 +273,14 @@ function setValidation(outputRange) {
   }
 
   // Batch Data Validation (Massive Performance Gain)
-  var ts = App.scheduleSheet.getDataRange().getValues();
+  var ts = App.getSheet("Schedule").getDataRange().getValues();
   var rulesD = [];
   var rulesE = [];
 
   for (var r = 3; r < ts.length; r++) {
     var week = ts[r][1];
     if (ranges.has(week)) {
-      var range = App.tournamentsSheet.getRange(ranges.get(week));
+      var range = App.getSheet("Tournaments").getRange(ranges.get(week));
       var rule = SpreadsheetApp.newDataValidation().requireValueInRange(range, true).build();
       rulesD.push([rule]);
       rulesE.push([rule]);
@@ -313,8 +292,8 @@ function setValidation(outputRange) {
 
   // Apply all rules to the entire columns at once instead of in a loop
   if (rulesD.length > 0) {
-    App.scheduleSheet.getRange(4, 4, rulesD.length, 1).setDataValidations(rulesD); // Column D
-    App.scheduleSheet.getRange(4, 5, rulesE.length, 1).setDataValidations(rulesE); // Column E
+    App.getSheet("Schedule").getRange(4, 4, rulesD.length, 1).setDataValidations(rulesD); // Column D
+    App.getSheet("Schedule").getRange(4, 5, rulesE.length, 1).setDataValidations(rulesE); // Column E
   }
 }
 
@@ -322,15 +301,15 @@ function refreshTournaments() {
   // Aggregate tournaments
   var tournaments = getTournamentCalendarFromSE()
     .concat(getSeasonPlanFromDK2())
-    .concat(getOtherActivities())
-    .concat(getTournamentsFromBWF()); // Added the BWF pipeline
+    .concat(getOtherActivities());
 
   if (tournaments.length === 0) return;
 
-  var outputRange = App.tournamentsSheet.getRange(4, 1, tournaments.length, tournaments[0].length);
+  var tournamentsSheet = App.getSheet("Tournaments");
+  var outputRange = tournamentsSheet.getRange(4, 1, tournaments.length, tournaments[0].length);
   
   // Clear the existing data to prevent lingering old rows if the new dataset is smaller
-  App.tournamentsSheet.getRange(4, 1, App.tournamentsSheet.getLastRow(), tournaments[0].length).clearContent();
+  tournamentsSheet.getRange(4, 1, tournamentsSheet.getLastRow(), tournaments[0].length).clearContent();
   
   // Write and sort
   outputRange.setValues(tournaments);

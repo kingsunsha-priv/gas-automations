@@ -1,3 +1,14 @@
+var countryMap = new Map([
+  ["SE", "Sweden"],
+  ["DK", "Denmark"],
+  ["LI", "Lithuanian"],
+  ["SP", "Spain"],
+  ["HUN", "Hungry"],
+  ["NOR", "Norway"],
+  ["POL", "Poland"],
+  ["SLO", "Slovenia"]
+]);
+
 function addOneDayToDate(date){
   // when creating a calendar event, enddate must be increased by one
   date.setDate(date.getDate() + 1);
@@ -5,9 +16,14 @@ function addOneDayToDate(date){
 }
 
 function formatDate(date) {
-  if (date == "") return "";
+  if (date === "" || date == null) return "";
 
-  return Utilities.formatDate(date, 'CET', 'yyyy-MM-dd');
+  var dateValue = date instanceof Date ? date : new Date(date);
+  if (isNaN(dateValue.getTime())) {
+    throw new Error("Invalid date value: " + date);
+  }
+
+  return Utilities.formatDate(dateValue, 'CET', 'yyyy-MM-dd');
 }
 
 function GetCalendarEvents() {
@@ -43,7 +59,7 @@ function SyncCalendar() {
   var now = new Date();
 
   // set validation by week
-  var ts = App.scheduleSheet.getDataRange().getValues();
+  var ts = App.getSheet("Schedule").getDataRange().getValues();
 
   for (var r = 3; r < ts.length; r++) {
     /* col 3: first choice, col 4: alternative */
@@ -88,12 +104,4 @@ function SyncCalendar() {
   }
 
   CleanCalendarEvents(existingEvents);
-}
-
-function testNamedRanges() {
-  const namedRanges = App.scheduleSheet.getDataSourceTables();
-  const dts = App.spreadsheet.getDataSourceTables();
-  if (namedRanges.length > 1) {
-    Logger.log(namedRanges[0].getName());
-  }
 }
