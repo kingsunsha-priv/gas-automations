@@ -15,7 +15,7 @@ function testScrapeFirstCategory() {
  * Outputs to a sheet named "Ranking".
  */
 function runFullScrape() {
-  executeScraper(false);
+  return executeScraper(false);
 }
 
 // ---------------------------------------------------------
@@ -30,7 +30,7 @@ function executeScraper(isTestMode) {
   
   if (!myCookies) {
     Logger.log("Error: Cookie not found. Please ensure 'badminton_sweden_web_cookie' is configured in your settings sheet.");
-    return;
+    return { updated: false, alreadyLatest: false };
   }
 
   // 2. HTTP Request Setup
@@ -47,15 +47,20 @@ function executeScraper(isTestMode) {
 
   // 3. Automatically get the latest ranking ID
   Logger.log("Fetching the latest ranking ID from the overview page...");
-  const rankingId = getLatestRankingId(options);
+  const rankingInfo = getLatestRankingInfo(options);
   
-  if (!rankingId) {
-    Logger.log("Failed to find a valid ranking ID. Script aborted.");
-    return;
+  if (!rankingInfo) {
+    Logger.log("Failed to find the latest ranking ID and published date. Script aborted.");
+    return { updated: false, alreadyLatest: false };
   }
-  Logger.log(`Success! Found latest ranking ID: ${rankingId}`);
-  
-  Utilities.sleep(1500);
+  const rankingId = rankingInfo.id;
+  Logger.log(`Success! Found latest ranking ID: ${rankingId} (published ${rankingInfo.publishedDate})`);
+
+  const properties = PropertiesService.getDocumentProperties();
+  if (!isTestMode && properties.getProperty('ranking_latest_id') === rankingId) {
+    Logger.log(`Ranking ${rankingId} is already fetched. Skipping scrape.`);
+    return { updated: false, alreadyLatest: true };
+  }
 
   // 4. Generate the full list of Categories
   const categoryGroups = [
@@ -93,91 +98,121 @@ function executeScraper(isTestMode) {
   ];
   allParsedData.push(headers);
 
-  // 5. Loop through categories
+  // 5. Fetch and process categories in small batches
   Logger.log(`Starting scrape of ${targetCategories.length} categories using ID ${rankingId}...`);
   
-  for (let i = 0; i < targetCategories.length; i++) {
-    const cat = targetCategories[i];
-    const url = `https://badmintonsweden.tournamentsoftware.com/ranking/category.aspx?id=${rankingId}&category=${cat.categoryId}&ogid=${ogId}&p=1&ps=100`;
-    
-    Logger.log(`[${i+1}/${targetCategories.length}] Fetching ${cat.groupName} ${cat.eventName}...`);
-    
-    const response = UrlFetchApp.fetch(url, options);
-    const htmlCode = response.getContentText();
+  const batchSize = 5;
+  let fetchFailed = false;
+  for (let batchStart = 0; batchStart < targetCategories.length; batchStart += batchSize) {
+    const categoryBatch = targetCategories.slice(batchStart, batchStart + batchSize);
+    const requests = categoryBatch.map(cat => ({
+      url: `https://badmintonsweden.tournamentsoftware.com/ranking/category.aspx?id=${rankingId}&category=${cat.categoryId}&ogid=${ogId}&p=1&ps=100`,
+      method: options.method,
+      muteHttpExceptions: options.muteHttpExceptions,
+      headers: options.headers
+    }));
 
-    if (response.getResponseCode() !== 200 || htmlCode.includes("Cloudflare")) {
-      Logger.log(`Failed to fetch ${cat.groupName} ${cat.eventName}. Cookies might be expired.`);
-      break; 
-    }
-
-    const $ = Cheerio.load(htmlCode);
-    
-    $('table.ruler tr').each((rowIndex, rowElement) => {
-      const isHeaderRow = $(rowElement).find('th').length > 0;
-      if (isHeaderRow) return; // Skip HTML headers, we hardcoded our own
-      
-      const combinedRowText = $(rowElement).text().toLowerCase();
-      // Filter out Pagination rows
-      if (combinedRowText.includes("resultat per sida") || 
-          combinedRowText.includes("results per page") ||
-          combinedRowText.includes("nästa") ||
-          combinedRowText.includes("sista")) {
-        return; 
-      }
-
-      const tds = $(rowElement).find('td');
-      
-      // Ensure this is a valid player data row (should have ~12 standard cells)
-      if (tds.length >= 11) {
-        
-        // Extract Rank Change with simplified format (x, -x, 0, New)
-        const rankChangeEl = $(tds[1]);
-        let rankChange = rankChangeEl.text().replace(/\u00a0/g, " ").trim();
-        const className = rankChangeEl.attr('class') || "";
-        
-        if (className.includes('rank_down')) rankChange = `-${rankChange}`;
-        else if (className.includes('rank_up')) rankChange = rankChange; // Keep as positive number
-        else if (className.includes('rank_same')) rankChange = "0";
-        else if (className.includes('rank_new')) rankChange = "New";
-
-        // Extract explicit cell indexes (ignoring indices 2 and 4 which hold empty icons/flags)
-        const placering = $(tds[0]).text().replace(/\u00a0/g, " ").trim();
-        const spelare   = $(tds[3]).text().replace(/\u00a0/g, " ").trim();
-        const licnr     = $(tds[5]).text().replace(/\u00a0/g, " ").trim();
-        const fodelsear = $(tds[6]).text().replace(/\u00a0/g, " ").trim();
-        const poang     = $(tds[7]).text().replace(/\u00a0/g, " ").trim();
-        const tavlingar = $(tds[8]).text().replace(/\u00a0/g, " ").trim();
-        const distrikt  = $(tds[9]).text().replace(/\u00a0/g, " ").trim();
-        const klubb     = $(tds[10]).text().replace(/\u00a0/g, " ").trim();
-        const niva      = tds.length >= 12 ? $(tds[11]).text().replace(/\u00a0/g, " ").trim() : "";
-
-        // Push cleanly compiled row
-        allParsedData.push([
-          cat.groupName, // Age Group
-          cat.eventName, // Event
-          placering,
-          rankChange,
-          spelare,
-          licnr,
-          fodelsear,
-          poang,
-          tavlingar,
-          distrikt,
-          klubb,
-          niva
-        ]);
-      }
+    categoryBatch.forEach((cat, batchIndex) => {
+      Logger.log(`[${batchStart + batchIndex + 1}/${targetCategories.length}] Fetching ${cat.groupName} ${cat.eventName}...`);
     });
 
-    Utilities.sleep(1500); 
+    const responses = UrlFetchApp.fetchAll(requests);
+    for (let batchIndex = 0; batchIndex < categoryBatch.length; batchIndex++) {
+      const cat = categoryBatch[batchIndex];
+      const response = responses[batchIndex];
+      const htmlCode = response.getContentText();
+
+      if (response.getResponseCode() !== 200 || htmlCode.includes("Cloudflare")) {
+        Logger.log(`Failed to fetch ${cat.groupName} ${cat.eventName}. Cookies might be expired.`);
+        fetchFailed = true;
+        break;
+      }
+
+      const $ = Cheerio.load(htmlCode);
+
+      $('table.ruler tr').each((rowIndex, rowElement) => {
+        const isHeaderRow = $(rowElement).find('th').length > 0;
+        if (isHeaderRow) return; // Skip HTML headers, we hardcoded our own
+
+        const combinedRowText = $(rowElement).text().toLowerCase();
+        // Filter out Pagination rows
+        if (combinedRowText.includes("resultat per sida") ||
+            combinedRowText.includes("results per page") ||
+            combinedRowText.includes("nästa") ||
+            combinedRowText.includes("sista")) {
+          return;
+        }
+
+        const tds = $(rowElement).find('td');
+
+        // Ensure this is a valid player data row (should have ~12 standard cells)
+        if (tds.length >= 11) {
+          // Extract Rank Change with simplified format (x, -x, 0, New)
+          const rankChangeEl = $(tds[1]);
+          let rankChange = rankChangeEl.text().replace(/\u00a0/g, " ").trim();
+          const className = rankChangeEl.attr('class') || "";
+
+          if (className.includes('rank_down')) rankChange = `-${rankChange}`;
+          else if (className.includes('rank_up')) rankChange = rankChange; // Keep as positive number
+          else if (className.includes('rank_same')) rankChange = "0";
+          else if (className.includes('rank_new')) rankChange = "New";
+
+          // Extract explicit cell indexes (ignoring indices 2 and 4 which hold empty icons/flags)
+          const placering = $(tds[0]).text().replace(/\u00a0/g, " ").trim();
+          const spelare   = $(tds[3]).text().replace(/\u00a0/g, " ").trim();
+          const licnr     = $(tds[5]).text().replace(/\u00a0/g, " ").trim();
+          const fodelsear = $(tds[6]).text().replace(/\u00a0/g, " ").trim();
+          const poang     = $(tds[7]).text().replace(/\u00a0/g, " ").trim();
+          const tavlingar = $(tds[8]).text().replace(/\u00a0/g, " ").trim();
+          const distrikt  = $(tds[9]).text().replace(/\u00a0/g, " ").trim();
+          const klubb     = $(tds[10]).text().replace(/\u00a0/g, " ").trim();
+          const niva      = tds.length >= 12 ? $(tds[11]).text().replace(/\u00a0/g, " ").trim() : "";
+
+          // Push cleanly compiled row
+          allParsedData.push([
+            cat.groupName, // Age Group
+            cat.eventName, // Event
+            placering,
+            rankChange,
+            spelare,
+            licnr,
+            fodelsear,
+            poang,
+            tavlingar,
+            distrikt,
+            klubb,
+            niva
+          ]);
+        }
+      });
+    }
+
+    if (fetchFailed) break;
+    if (batchStart + categoryBatch.length < targetCategories.length) {
+      Utilities.sleep(500);
+    }
+  }
+
+  if (fetchFailed) {
+    Logger.log("Scrape was incomplete. Existing ranking data was left unchanged.");
+    return { updated: false, alreadyLatest: false };
   }
 
   // 6. Post-process and write data
   if (allParsedData.length > 1) { 
     const targetSheetName = isTestMode ? "Ranking Test" : "Ranking";
     writeToSheet(allParsedData, targetSheetName);
+    if (!isTestMode) {
+      properties.setProperties({
+        ranking_latest_id: rankingId,
+        ranking_published_date: rankingInfo.publishedDate
+      });
+      invalidatePublicRankingCache_();
+    }
+    return { updated: true, alreadyLatest: false };
   } else {
     Logger.log("No player data was found. The tables might be empty or layout changed.");
+    return { updated: false, alreadyLatest: false };
   }
 }
 
@@ -188,7 +223,7 @@ function executeScraper(isTestMode) {
 /**
  * Scrape the latest ranking ID from the overview page.
  */
-function getLatestRankingId(options) {
+function getLatestRankingInfo(options) {
   const url = "https://badmintonsweden.tournamentsoftware.com/ranking";
   const response = UrlFetchApp.fetch(url, options);
   const htmlCode = response.getContentText();
@@ -212,7 +247,21 @@ function getLatestRankingId(options) {
     }
   });
 
-  return latestId;
+  if (!latestId) {
+    Logger.log("Could not find a ranking ID on the overview page.");
+    return null;
+  }
+
+  const publishedDateMatch = $('.rankingdate').first().text().match(/\d{4}-\d{2}-\d{2}/);
+  if (!publishedDateMatch) {
+    Logger.log("Could not find the published ranking date on the overview page.");
+    return null;
+  }
+
+  return {
+    id: latestId,
+    publishedDate: publishedDateMatch[0]
+  };
 }
 
 /**

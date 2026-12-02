@@ -2,8 +2,12 @@
 // WEB APP ENDPOINTS FOR RANKING & SJT PLAYERS
 // =========================================================
 
-const RANKING_CACHE_KEY = 'lugi_public_rankings_v1';
+const RANKING_CACHE_KEY = 'lugi_public_rankings_v2';
 const RANKING_CACHE_TTL = 21600; // 6 hours
+
+function invalidatePublicRankingCache_() {
+  CacheService.getScriptCache().remove(RANKING_CACHE_KEY);
+}
 
 /**
  * Serves the public ranking page with pre-injected JSON data
@@ -45,6 +49,7 @@ function getPublicRankingData(forceRefresh) {
   const payload = {
     sjt: sjtData,
     ranking: rankingData,
+    rankingPublishedDate: PropertiesService.getDocumentProperties().getProperty('ranking_published_date') || '',
     lastUpdated: Utilities.formatDate(
       new Date(),
       Session.getScriptTimeZone() || 'Europe/Stockholm',
@@ -89,7 +94,7 @@ function rebuildSjtAndGetRankings() {
 
 /**
  * Full sync action: Scrapes all 30 categories via runFullScrape(),
- * updates "SJT Players" via extractSJTPlayers(), and refreshes the Web App cache (~45-60s).
+ * updates "SJT Players" via extractSJTPlayers(), and refreshes the Web App cache.
  */
 function syncAllRankingsAndGet() {
   const lock = LockService.getScriptLock();
@@ -99,11 +104,16 @@ function syncAllRankingsAndGet() {
 
   try {
     const ss = SpreadsheetApp.getActiveSpreadsheet();
-    const beforeCount = ss.getSheetByName('Ranking')
-      ? ss.getSheetByName('Ranking').getLastRow()
-      : 0;
+    const scrapeResult = runFullScrape();
+    if (scrapeResult.alreadyLatest) {
+      const currentData = getPublicRankingData(false);
+      currentData.alreadyLatest = true;
+      return currentData;
+    }
+    if (!scrapeResult.updated) {
+      throw new Error('Rankingen kunde inte hämtas. Befintliga rankingdata har behållits.');
+    }
 
-    runFullScrape();
     SpreadsheetApp.flush();
 
     const afterSheet = ss.getSheetByName('Ranking');

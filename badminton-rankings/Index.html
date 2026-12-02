@@ -72,6 +72,8 @@
       <div>
         <h5 class="mb-0 fw-bold">Lugi Badminton — Ranking &amp; SJT-spelare</h5>
         <small class="opacity-75" id="lastUpdatedLabel">Senast uppdaterad: -</small>
+        <br>
+        <small class="opacity-75" id="rankingPublishedDateLabel">Ranking publicerad: -</small>
       </div>
       <div class="d-flex flex-wrap gap-2">
         <button id="btnRefreshCache" class="btn btn-outline-light btn-sm" onclick="handleRebuildSjt()">
@@ -152,7 +154,7 @@
     </script>
 
   <script>
-    let appData = INITIAL_DATA || { sjt: { headers: [], rows: [] }, ranking: { headers: [], rows: [] }, lastUpdated: '' };
+    let appData = INITIAL_DATA || { sjt: { headers: [], rows: [] }, ranking: { headers: [], rows: [] }, lastUpdated: '', rankingPublishedDate: '' };
     let currentView = 'sjt';
 
     const AGE_ORDER = { U13: 1, U15: 2, U17: 3, U19: 4, U22: 5, Senior: 6 };
@@ -166,6 +168,8 @@
     function updateMeta() {
       document.getElementById('lastUpdatedLabel').textContent =
         'Senast uppdaterad: ' + (appData.lastUpdated || '-');
+      document.getElementById('rankingPublishedDateLabel').textContent =
+        'Ranking publicerad: ' + (appData.rankingPublishedDate || '-');
       document.getElementById('sjtCount').textContent = (appData.sjt && appData.sjt.rows) ? appData.sjt.rows.length : 0;
       document.getElementById('rankingCount').textContent = (appData.ranking && appData.ranking.rows) ? appData.ranking.rows.length : 0;
     }
@@ -288,13 +292,17 @@
     }
 
     function handleFullSync() {
-      setLoading(true, 'Hämtar senaste ranking för alla 30 kategorier från TournamentSoftware (tar ca 45–60 sek)...');
+      setLoading(true, 'Hämtar senaste ranking för alla 30 kategorier från TournamentSoftware (tar ca 15–25 sek)...');
       google.script.run
         .withSuccessHandler((freshData) => {
           appData = freshData;
           updateMeta();
           renderTable();
-          setLoading(false, 'Ny ranking och SJT-spelare har hämtats och publicerats!', 'success');
+          if (freshData.alreadyLatest) {
+            setLoading(false, 'Rankingen är redan uppdaterad till den senaste publiceringen.', 'info');
+          } else {
+            setLoading(false, 'Ny ranking och SJT-spelare har hämtats och publicerats!', 'success');
+          }
         })
         .withFailureHandler((err) => {
           setLoading(false, err.message || String(err), 'danger');
