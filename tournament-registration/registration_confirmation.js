@@ -7,7 +7,16 @@
  * and doubles pair status update emails from Gmail and syncs to Google Sheets.
  */
 function syncTournamentEntriesFromGmail() {
-  TournamentEntrySync.run();
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    throw new Error('A tournament entry sync is already running.');
+  }
+
+  try {
+    TournamentEntrySync.run();
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 // =========================================================
@@ -19,6 +28,7 @@ const TournamentEntrySync = {
   DEFAULT_LOOKBACK_DAYS: 60,       // Fallback if registration.lookback_days is missing in central config
   INCLUDE_PAST_TOURNAMENTS: false, // Set to true if you also want ended tournaments
   MAX_THREADS: 80,
+  GMAIL_BATCH_SIZE: 10,
   SHEET_NAME: 'Tournament Entries',
   MSG_META_CACHE_KEY: 'ts_msg_meta_v3',
 
@@ -170,6 +180,15 @@ const TournamentEntrySync = {
     });
   },
 
+  fetchGmailThreadsInBatches(threads) {
+    const messagesByThread = [];
+    for (let start = 0; start < threads.length; start += this.GMAIL_BATCH_SIZE) {
+      const batch = threads.slice(start, start + this.GMAIL_BATCH_SIZE);
+      messagesByThread.push.apply(messagesByThread, this.fetchGmailThreadsInBatch(batch));
+    }
+    return messagesByThread;
+  },
+
   /**
    * Orchestrates Gmail fetching, full snapshot parsing, doubles status patching,
    * and Google Sheet updates.
@@ -285,11 +304,11 @@ const TournamentEntrySync = {
 
     const cache = CacheService.getScriptCache();
     const retrievalStartedAt = Date.now();
-    let retrievalMethod = 'Gmail API batch';
+    let retrievalMethod = 'Gmail API batches';
     let messagesByThread = [];
     if (threads.length) {
       try {
-        messagesByThread = this.fetchGmailThreadsInBatch(threads);
+        messagesByThread = this.fetchGmailThreadsInBatches(threads);
       } catch (ex) {
         retrievalMethod = 'GmailApp fallback';
         Logger.log(`[warn] Gmail API batch failed; using GmailApp retrieval: ${ex.message}`);
