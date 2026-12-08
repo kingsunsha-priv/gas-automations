@@ -183,8 +183,10 @@ const TournamentEntrySync = {
 
     if (groupedMessages.size === 0) {
       Logger.log('No matching Badminton Sweden confirmation or doubles status emails found.');
-       Logger.log(`[perf] Total sync: ${Date.now() - runStartedAt} ms`);
-      return;
+      if (!this.spreadsheet.getSheetByName(this.SHEET_NAME)) {
+        Logger.log(`[perf] Total sync: ${Date.now() - runStartedAt} ms`);
+        return;
+      }
     }
 
     const headers = [
@@ -219,6 +221,9 @@ const TournamentEntrySync = {
     const hasInvalidIdRows = existingData
       .slice(1)
       .some((row) => row[0] && !this.isGuid(row[0]));
+    const hasPastTournamentRows = existingData
+      .slice(1)
+      .some((row) => this.isPastTournamentDate(row[2]));
 
     const tournamentsToProcess = [];
 
@@ -252,7 +257,7 @@ const TournamentEntrySync = {
       });
     });
 
-    if (tournamentsToProcess.length === 0) {
+    if (tournamentsToProcess.length === 0 && !hasPastTournamentRows) {
       Logger.log('Tournament Entries sheet is already up to date.');
       Logger.log(`[perf] Change detection: ${Date.now() - planningStartedAt} ms`);
       Logger.log(`[perf] Total sync: ${Date.now() - runStartedAt} ms`);
@@ -623,6 +628,17 @@ const TournamentEntrySync = {
     return new Date(parts[0], parts[1] - 1, parts[2]);
   },
 
+  isPastTournamentDate(dateStr, now) {
+    if (this.INCLUDE_PAST_TOURNAMENTS) return false;
+
+    const endDate = this.parseEndDate(dateStr);
+    if (!endDate) return false;
+
+    const today = now ? new Date(now) : new Date();
+    today.setHours(0, 0, 0, 0);
+    return endDate.getTime() < today.getTime();
+  },
+
   /**
    * Applies a parsed doubles status update onto a tournament's rows in memory.
    * Updates Request Status (col 13) and Email Timestamp (col 17) on matching active doubles rows,
@@ -748,7 +764,12 @@ const TournamentEntrySync = {
     // Keep rows for untouched tournaments (dropping any legacy non-GUID fallback rows)
     const retainedRows = existingData.slice(1).filter((row) => {
       const rowId = String(row[0] || '').trim();
-      return rowId && this.isGuid(rowId) && !tournamentsBeingUpdated.has(rowId);
+      return (
+        rowId &&
+        this.isGuid(rowId) &&
+        !tournamentsBeingUpdated.has(rowId) &&
+        !this.isPastTournamentDate(row[2])
+      );
     });
 
     const finalRows = retainedRows.concat(rebuiltRows);
@@ -814,7 +835,7 @@ const TournamentEntrySync = {
 // 3. WEB APP ENDPOINTS (Cached + Single-Trip Injection)
 // =========================================================
 
-const PUBLIC_ENTRIES_CACHE_KEY = 'public_tournament_entries_v1';
+const PUBLIC_ENTRIES_CACHE_KEY = 'public_tournament_entries_v2';
 const PUBLIC_ENTRIES_CACHE_TTL = 21600; // 6 hours
 
 /**
@@ -865,6 +886,7 @@ function getPublicTournamentEntries(forceRefresh) {
   for (let i = 0; i < values.length; i++) {
     const row = values[i];
     if (!row[1]) continue;
+    if (TournamentEntrySync.isPastTournamentDate(row[2])) continue;
 
     const emailTs = row[17] || '';
     if (emailTs > latestSync) {
