@@ -36,20 +36,33 @@ function buildHeaderMap(headers) {
  */
 function ParseLogLine(line) {
   if (!line) return null;
+  function removeTrailingTimestamp(status) {
+    return status.replace(/\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s*$/, "").trim();
+  }
+
   if (line.indexOf('\t') >= 0) {
     var parts = line.split('\t');
     return {
       time: parts[0].trim(),
       location: parts.length > 2 ? parts[1].trim() : "", // 提取出 Location (如: Wolka Kosowska, Poland)
-      status: parts[parts.length - 1].trim()
+      status: removeTrailingTimestamp(parts[parts.length - 1].trim())
     };
   } else {
+    var statusTimestampMatch = line.match(/^(.*?)\s+(\d{4}-\d{2}-\d{2}\s\d{2}:\d{2}:\d{2})$/);
+    if (statusTimestampMatch) {
+      return {
+        time: statusTimestampMatch[2].trim(),
+        location: "",
+        status: statusTimestampMatch[1].trim()
+      };
+    }
+
     var match = line.match(/^(\d{4}-\d{2}-\d{2}\s\d{2}:\d{2}:\d{2})\s+(.+)$/);
     if (match) {
       return {
         time: match[1].trim(),
         location: "",
-        status: match[2].trim()
+        status: removeTrailingTimestamp(match[2].trim())
       };
     }
   }
