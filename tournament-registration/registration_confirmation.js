@@ -278,6 +278,12 @@ const TournamentEntrySync = {
 
     if (tournamentsToProcess.length === 0 && !hasPastTournamentRows) {
       Logger.log('Tournament Entries sheet is already up to date.');
+      this.writeBatchToSheet(
+        sheet,
+        headers,
+        existingData.slice(1).map((row) => row.slice(0, headers.length))
+      );
+      CacheService.getScriptCache().remove(PUBLIC_ENTRIES_CACHE_KEY);
       Logger.log(`[perf] Change detection: ${Date.now() - planningStartedAt} ms`);
       Logger.log(`[perf] Total sync: ${Date.now() - runStartedAt} ms`);
       return;
@@ -719,6 +725,25 @@ const TournamentEntrySync = {
     }
   },
 
+  getSheetSortKeys(row) {
+    const dateMatch = String(row[2] || '').match(/\d{4}-\d{2}-\d{2}/);
+    const dateParts = dateMatch ? dateMatch[0].split('-').map(Number) : null;
+    const dateKey = dateParts
+      ? new Date(dateParts[0], dateParts[1] - 1, dateParts[2])
+      : new Date(0);
+
+    const klass = String(row[4] || '').trim();
+    const classMatch = klass.match(/\b(HS|DS|HD|DD|MD)\b/i);
+    const classOrder = { HS: 0, DS: 1, HD: 2, DD: 3, MD: 4 };
+    const classKey = classMatch ? classOrder[classMatch[1].toUpperCase()] : 5;
+    const ageMatch = klass.match(/\bU(\d+)\b/i);
+    const ageKey = ageMatch
+      ? Number(ageMatch[1])
+      : (/\b(senior|adult)\b/i.test(klass) ? 1000 : 1001);
+
+    return [dateKey, classKey, ageKey];
+  },
+
   /**
    * Syncs confirmed, withdrawn, and doubles-status-patched entries into one sheet.
    */
@@ -793,16 +818,6 @@ const TournamentEntrySync = {
 
     const finalRows = retainedRows.concat(rebuiltRows);
 
-    // Sort by Tournament Date, Tournament Name, Class, then Player 1
-    finalRows.sort((a, b) => {
-      return (
-        String(a[2]).localeCompare(String(b[2])) ||
-        String(a[1]).localeCompare(String(b[1])) ||
-        String(a[4]).localeCompare(String(b[4])) ||
-        String(a[5]).localeCompare(String(b[5]))
-      );
-    });
-
     this.writeBatchToSheet(sheet, headers, finalRows);
     CacheService.getScriptCache().remove(PUBLIC_ENTRIES_CACHE_KEY);
     Logger.log(
@@ -837,7 +852,9 @@ const TournamentEntrySync = {
 
   writeBatchToSheet(sheet, headers, rows) {
     const lastRow = sheet.getLastRow();
-    const clearCols = Math.max(sheet.getLastColumn(), headers.length);
+    const sortKeyCount = 3;
+    const outputWidth = headers.length + sortKeyCount;
+    const clearCols = Math.max(sheet.getLastColumn(), outputWidth);
     if (lastRow > 1) {
       sheet.getRange(2, 1, lastRow - 1, clearCols).clearContent();
     }
@@ -845,7 +862,20 @@ const TournamentEntrySync = {
     sheet.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold');
 
     if (rows.length > 0) {
-      sheet.getRange(2, 1, rows.length, headers.length).setValues(rows);
+      const rowsWithSortKeys = rows.map((row) =>
+        row.slice(0, headers.length).concat(this.getSheetSortKeys(row))
+      );
+      const outputRange = sheet.getRange(2, 1, rows.length, outputWidth);
+      outputRange.setValues(rowsWithSortKeys);
+      outputRange.sort([
+        { column: headers.length + 1, ascending: true },
+        { column: 2, ascending: true },
+        { column: headers.length + 2, ascending: true },
+        { column: headers.length + 3, ascending: true },
+        { column: 5, ascending: true },
+        { column: 6, ascending: true },
+      ]);
+      sheet.getRange(2, headers.length + 1, rows.length, sortKeyCount).clearContent();
     }
   },
 };
