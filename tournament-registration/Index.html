@@ -26,8 +26,44 @@
           <label class="form-check-label small" for="showWithdrawn">Visa avanmälda</label>
         </div>
         <button id="syncBtn" class="btn btn-sm btn-primary d-flex align-items-center gap-1" onclick="triggerSync()">
-          Synka &amp; uppdatera
+          Synka &amp; verifiera
         </button>
+      </div>
+    </div>
+
+    <div id="verificationPanel" class="card mb-3">
+      <div class="card-header bg-white d-flex flex-wrap justify-content-between align-items-center gap-2">
+        <strong>Verifiering mot bekräftelse</strong>
+        <div class="d-flex flex-wrap align-items-center gap-3">
+          <div class="form-check form-switch mb-0">
+            <input class="form-check-input" type="checkbox" id="showAllVerificationRows">
+            <label class="form-check-label small" for="showAllVerificationRows">Visa alla rader</label>
+          </div>
+          <small class="text-muted" id="verificationSummary"></small>
+        </div>
+      </div>
+      <div class="table-responsive">
+        <table class="table table-hover align-middle mb-0 small">
+          <thead class="table-light">
+            <tr>
+              <th>Tävling</th>
+              <th>Typ</th>
+              <th>Begärd klass</th>
+              <th>Spelare</th>
+              <th>Partner</th>
+              <th>Status</th>
+              <th>Bekräftad klass</th>
+              <th>Bekräftad anmälan</th>
+              <th>Registrerad</th>
+              <th>Notering</th>
+            </tr>
+          </thead>
+          <tbody id="verificationBody">
+            <tr>
+              <td colspan="10" class="text-center py-4 text-muted">Klicka på synka &amp; verifiera för att jämföra anmälningarna.</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
     </div>
 
@@ -54,6 +90,7 @@
             <tr>
               <th>Tävling</th>
               <th>Datum</th>
+              <th>Registrerad</th>
               <th>Klass</th>
               <th>Spelare</th>
               <th>Partner</th>
@@ -62,23 +99,28 @@
           </thead>
           <tbody id="entriesBody">
             <tr>
-              <td colspan="6" class="text-center py-4 text-muted">Laddar tävlingsdata...</td>
+              <td colspan="7" class="text-center py-4 text-muted">Laddar tävlingsdata...</td>
             </tr>
           </tbody>
         </table>
       </div>
     </div>
+
   </div>
 
   <script>
     // Server-injected payload from doGet() — renders immediately without a second RPC call
     const INITIAL_PAYLOAD = <?!= initialDataJson ?>;
+    const INITIAL_VERIFICATION = <?!= initialVerificationJson ?>;
     let allEntries = [];
+    let allVerificationEntries = [];
+    let verificationRefreshedAt = '';
 
     document.addEventListener('DOMContentLoaded', () => {
       document.getElementById('tournamentFilter').addEventListener('change', renderTable);
       document.getElementById('searchInput').addEventListener('input', renderTable);
       document.getElementById('showWithdrawn').addEventListener('change', renderTable);
+      document.getElementById('showAllVerificationRows').addEventListener('change', renderVerificationTable);
 
       if (INITIAL_PAYLOAD && Array.isArray(INITIAL_PAYLOAD.entries)) {
         initData(INITIAL_PAYLOAD);
@@ -88,30 +130,101 @@
           .withFailureHandler(showError)
           .getPublicTournamentEntries(false);
       }
+
+      if (INITIAL_VERIFICATION && Array.isArray(INITIAL_VERIFICATION.entries)) {
+        renderVerificationResults(INITIAL_VERIFICATION, true);
+      }
     });
 
     function triggerSync() {
       const btn = document.getElementById('syncBtn');
+      const panel = document.getElementById('verificationPanel');
+      const summary = document.getElementById('verificationSummary');
+      const tbody = document.getElementById('verificationBody');
+      const showAllToggle = document.getElementById('showAllVerificationRows');
       const statusEl = document.getElementById('lastUpdated');
       const previousStatus = statusEl.textContent;
 
+      panel.classList.remove('d-none');
       btn.disabled = true;
-      btn.innerHTML = '<span class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span> Synkar...';
-      statusEl.textContent = 'Hämtar senaste bekräftelsemail från Gmail...';
+      showAllToggle.disabled = true;
+      btn.innerHTML = '<span class="spinner-border spinner-border-sm" role="status" aria-hidden="true"></span> Synkar &amp; verifierar...';
+      statusEl.textContent = 'Hämtar nya bekräftelsemail och verifierar anmälningarna...';
+      summary.textContent = 'Synkroniserar bekräftelser och jämför formuläranmälningar...';
+      tbody.innerHTML = '<tr><td colspan="10" class="text-center py-4 text-muted">Synkronisering och verifiering pågår...</td></tr>';
 
       google.script.run
         .withSuccessHandler(payload => {
-          btn.disabled = false;
-          btn.textContent = 'Synka & uppdatera';
-          initData(payload);
+          renderVerificationResults(payload.verification);
+          initData(payload.tournamentEntries);
         })
         .withFailureHandler(err => {
           btn.disabled = false;
-          btn.textContent = 'Synka & uppdatera';
+          btn.textContent = 'Synka & verifiera';
+          showAllToggle.disabled = false;
           statusEl.textContent = previousStatus;
-          alert('Synkronisering misslyckades: ' + (err.message || err));
+          summary.textContent = 'Synkronisering eller verifiering misslyckades.';
+          tbody.innerHTML = `<tr><td colspan="10" class="text-center py-4 text-danger">${escapeHtml(err.message || err)}</td></tr>`;
         })
         .syncAndGetTournamentEntries();
+    }
+
+    function renderVerificationResults(payload, useSavedTimestamp) {
+      const btn = document.getElementById('syncBtn');
+      document.getElementById('showAllVerificationRows').disabled = false;
+      btn.disabled = false;
+      btn.textContent = 'Synka & verifiera';
+      allVerificationEntries = payload && Array.isArray(payload.entries) ? payload.entries : [];
+      verificationRefreshedAt = useSavedTimestamp
+        ? (allVerificationEntries[0] && allVerificationEntries[0].verifiedOn) || ''
+        : new Date().toLocaleString();
+      renderVerificationTable();
+    }
+
+    function renderVerificationTable() {
+      const summary = document.getElementById('verificationSummary');
+      const tbody = document.getElementById('verificationBody');
+      const showAll = document.getElementById('showAllVerificationRows').checked;
+      const nonConfirmed = allVerificationEntries.filter(item => item.status !== 'Confirmed');
+      const entries = showAll ? allVerificationEntries : nonConfirmed;
+      const refreshedLabel = verificationRefreshedAt ? ` · ${verificationRefreshedAt}` : '';
+
+      summary.textContent = showAll
+        ? `Visar alla ${entries.length} rader · ${nonConfirmed.length} ej bekräftade${refreshedLabel}`
+        : `Visar ${entries.length} ej bekräftade av ${allVerificationEntries.length} rader${refreshedLabel}`;
+
+      if (entries.length === 0) {
+        const emptyMessage = allVerificationEntries.length === 0
+          ? 'Inga kommande anmälningar att verifiera.'
+          : 'Inga ej bekräftade anmälningar.';
+        tbody.innerHTML = `<tr><td colspan="10" class="text-center py-4 text-muted">${emptyMessage}</td></tr>`;
+        return;
+      }
+
+      tbody.innerHTML = entries.map(item => {
+        const statusLabels = {
+          Confirmed: ['Bekräftad', 'bg-success'],
+          Missing: ['Saknas', 'bg-danger'],
+          Withdrawn: ['Avanmäld', 'bg-secondary'],
+          'Class mismatch': ['Klassavvikelse', 'bg-warning text-dark']
+        };
+        const status = statusLabels[item.status] || [item.status || 'Okänd', 'bg-secondary'];
+
+        return `
+          <tr>
+            <td class="fw-semibold">${escapeHtml(item.tournament)}</td>
+            <td>${escapeHtml(item.requestType)}</td>
+            <td>${escapeHtml(item.requestedClass)}</td>
+            <td>${escapeHtml(item.player)}</td>
+            <td>${escapeHtml(item.partner || '-')}</td>
+            <td><span class="badge ${status[1]}">${escapeHtml(status[0])}</span></td>
+            <td>${escapeHtml(item.confirmedClass)}</td>
+            <td>${escapeHtml(item.confirmedEntry)}</td>
+            <td class="text-nowrap">${escapeHtml(item.registrationTimestamp)}</td>
+            <td>${escapeHtml(item.notes)}</td>
+          </tr>
+        `;
+      }).join('');
     }
 
     function initData(payload) {
@@ -165,7 +278,7 @@
       document.getElementById('countBadge').textContent = `${filtered.length} anmälningar`;
 
       if (filtered.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="6" class="text-center py-4 text-muted">Inga anmälningar matchar filtret.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="7" class="text-center py-4 text-muted">Inga anmälningar matchar filtret.</td></tr>';
         return;
       }
 
@@ -179,6 +292,7 @@
           <tr class="${rowClass}">
             <td class="fw-semibold">${escapeHtml(item.tournamentName)}</td>
             <td class="text-nowrap">${escapeHtml(item.tournamentDate)}</td>
+            <td class="text-nowrap">${escapeHtml(item.registrationTimestamp || '-')}</td>
             <td><span class="badge bg-secondary">${escapeHtml(item.klass)}</span></td>
             <td>${escapeHtml(item.player1)}</td>
             <td>${escapeHtml(item.player2 || '-')}</td>
@@ -190,7 +304,7 @@
 
     function showError(err) {
       document.getElementById('entriesBody').innerHTML =
-        `<tr><td colspan="6" class="text-center py-4 text-danger">Kunde inte ladda data: ${escapeHtml(err.message)}</td></tr>`;
+        `<tr><td colspan="7" class="text-center py-4 text-danger">Kunde inte ladda data: ${escapeHtml(err.message)}</td></tr>`;
     }
 
     function escapeHtml(str) {

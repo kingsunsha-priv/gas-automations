@@ -19,6 +19,51 @@ function syncTournamentEntriesFromGmail() {
   }
 }
 
+/**
+ * Runs signup-versus-confirmation verification without fetching Gmail.
+ * This can be used as a manual menu action or as a time-driven trigger.
+ */
+function verifyTournamentRegistrations() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    throw new Error('A tournament registration sync is already running.');
+  }
+
+  try {
+    TournamentEntrySync.verifyRegistrationEntries();
+    CacheService.getScriptCache().remove(PUBLIC_ENTRIES_CACHE_KEY);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function verifyAndGetPublicRegistrationResults() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    throw new Error('A tournament registration sync is already running.');
+  }
+
+  try {
+    TournamentEntrySync.verifyRegistrationEntries();
+    SpreadsheetApp.flush();
+    CacheService.getScriptCache().remove(PUBLIC_ENTRIES_CACHE_KEY);
+    return {
+      verification: TournamentEntrySync.getPublicRegistrationVerificationResults(),
+      tournamentEntries: getPublicTournamentEntries(true),
+    };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('Tournament Registration')
+    .addItem('Sync confirmation emails', 'syncTournamentEntriesFromGmail')
+    .addItem('Verify signup entries', 'verifyTournamentRegistrations')
+    .addToUi();
+}
+
 // =========================================================
 // 2. NAMESPACED APPLICATION LOGIC
 // =========================================================
@@ -30,6 +75,12 @@ const TournamentEntrySync = {
   MAX_THREADS: 80,
   GMAIL_BATCH_SIZE: 10,
   SHEET_NAME: 'Tournament Entries',
+  SYNC_STATE_SHEET_NAME: 'Email Sync State',
+  LEGACY_LAST_EMAIL_SYNC_PROPERTY_KEY: 'ts_last_email_sync_ms_v1',
+  VERIFICATION_SHEET_NAME: 'Registration Verification',
+  SIGNUP_SPREADSHEET_ID: '1BeMO_yA7hFl6Zoj20DkLPFwFu564JqPYqHWZbq5lhj4',
+  SIGNUP_SHEET_NAMES: ['Junior', 'ABCD', 'Elit', 'Veteran'],
+  SKIPPED_VERIFICATION_TOURNAMENTS: ['victor swedish open'],
   MSG_META_CACHE_KEY: 'ts_msg_meta_v3',
 
   get lookbackDays() {
@@ -197,12 +248,16 @@ const TournamentEntrySync = {
      const runStartedAt = Date.now();
      const gmailStartedAt = Date.now();
     const messageBodyCache = new WeakMap();
-    const groupedMessages = this.fetchMessagesByTournament(messageBodyCache);
+    const fetchResult = this.fetchMessagesByTournament(messageBodyCache);
+    const groupedMessages = fetchResult.groupedMessages;
      Logger.log(`[perf] Gmail search/grouping: ${Date.now() - gmailStartedAt} ms`);
 
     if (groupedMessages.size === 0) {
       Logger.log('No matching Badminton Sweden confirmation or doubles status emails found.');
       if (!this.spreadsheet.getSheetByName(this.SHEET_NAME)) {
+        this.verifyRegistrationEntries();
+        CacheService.getScriptCache().remove(PUBLIC_ENTRIES_CACHE_KEY);
+        this.saveEmailSyncCursor(fetchResult);
         Logger.log(`[perf] Total sync: ${Date.now() - runStartedAt} ms`);
         return;
       }
@@ -278,12 +333,9 @@ const TournamentEntrySync = {
 
     if (tournamentsToProcess.length === 0 && !hasPastTournamentRows) {
       Logger.log('Tournament Entries sheet is already up to date.');
-      this.writeBatchToSheet(
-        sheet,
-        headers,
-        existingData.slice(1).map((row) => row.slice(0, headers.length))
-      );
+      this.verifyRegistrationEntries();
       CacheService.getScriptCache().remove(PUBLIC_ENTRIES_CACHE_KEY);
+      this.saveEmailSyncCursor(fetchResult);
       Logger.log(`[perf] Change detection: ${Date.now() - planningStartedAt} ms`);
       Logger.log(`[perf] Total sync: ${Date.now() - runStartedAt} ms`);
       return;
@@ -292,6 +344,9 @@ const TournamentEntrySync = {
     Logger.log(`[perf] Change detection: ${Date.now() - planningStartedAt} ms`);
     const sheetSyncStartedAt = Date.now();
     this.syncEntriesSheet(sheet, headers, existingData, tournamentsToProcess, messageBodyCache);
+    this.verifyRegistrationEntries();
+    this.saveEmailSyncCursor(fetchResult);
+    CacheService.getScriptCache().remove(PUBLIC_ENTRIES_CACHE_KEY);
     Logger.log(`[perf] Parse/sheet sync: ${Date.now() - sheetSyncStartedAt} ms`);
     Logger.log(`[perf] Total sync: ${Date.now() - runStartedAt} ms`);
   },
@@ -300,25 +355,41 @@ const TournamentEntrySync = {
    * Searches recent Gmail for both:
    *  1) Full group entry confirmations ("bekräftelse av anmälan till")
    *  2) Doubles pair status updates ("Status update for one of your doubles pairs")
-   * Groups them by Tournament GUID.
+   * Uses a sheet-backed email timestamp after the initial lookback, then groups new messages by Tournament GUID.
    */
   fetchMessagesByTournament(messageBodyCache) {
-    const query = `from:notifications@tournamentsoftware.com (subject:"bekräftelse av anmälan till" OR subject:"Status update for one of your doubles pairs") newer_than:${this.lookbackDays}d`;
+    const cursorMs = this.getEmailSyncCursorMs();
+    const afterSeconds = cursorMs ? Math.max(0, Math.floor(cursorMs / 1000) - 2) : 0;
+    const dateQuery = cursorMs ? `after:${afterSeconds}` : `newer_than:${this.lookbackDays}d`;
+    const query = `from:notifications@tournamentsoftware.com (subject:"bekräftelse av anmälan till" OR subject:"Status update for one of your doubles pairs") ${dateQuery}`;
     const searchStartedAt = Date.now();
     const threads = GmailApp.search(query, 0, this.MAX_THREADS);
     Logger.log(`[perf] Gmail search: ${Date.now() - searchStartedAt} ms (${threads.length} threads)`);
+
+    const threadsToFetch = cursorMs
+      ? threads.filter((thread) => thread.getLastMessageDate().getTime() > cursorMs)
+      : threads;
+    if (threadsToFetch.length === 0) {
+      Logger.log('No new confirmation emails since the previous sync.');
+      return {
+        groupedMessages: new Map(),
+        cursorMs,
+        newestEmailTimestampMs: cursorMs || searchStartedAt,
+        canAdvanceCursor: threads.length < this.MAX_THREADS,
+      };
+    }
 
     const cache = CacheService.getScriptCache();
     const retrievalStartedAt = Date.now();
     let retrievalMethod = 'Gmail API batches';
     let messagesByThread = [];
-    if (threads.length) {
+    if (threadsToFetch.length) {
       try {
-        messagesByThread = this.fetchGmailThreadsInBatches(threads);
+        messagesByThread = this.fetchGmailThreadsInBatches(threadsToFetch);
       } catch (ex) {
         retrievalMethod = 'GmailApp fallback';
         Logger.log(`[warn] Gmail API batch failed; using GmailApp retrieval: ${ex.message}`);
-        messagesByThread = GmailApp.getMessagesForThreads(threads);
+        messagesByThread = GmailApp.getMessagesForThreads(threadsToFetch);
       }
     }
     const messageCount = messagesByThread.reduce((count, messages) => count + messages.length, 0);
@@ -333,6 +404,7 @@ const TournamentEntrySync = {
       msgMeta = {};
     }
     let metaChanged = false;
+    let newestEmailTimestampMs = cursorMs;
 
     const todayStart = new Date();
     todayStart.setHours(0, 0, 0, 0);
@@ -343,8 +415,14 @@ const TournamentEntrySync = {
       messages.forEach((msg) => {
         const msgId = msg.getId();
         const msgDate = msg.getDate();
+        const msgTimestampMs = msgDate.getTime();
+        if (cursorMs && msgTimestampMs <= cursorMs) return;
+        newestEmailTimestampMs = Math.max(newestEmailTimestampMs, msgTimestampMs);
+
         const subject = msg.getSubject() || '';
         const isDoublesUpdate = /status update for one of your doubles pairs/i.test(subject);
+        const isConfirmation = /bekräftelse av anmälan till/i.test(subject);
+        if (!isDoublesUpdate && !isConfirmation) return;
 
         let info = msgMeta[msgId];
         if (!info || !this.isGuid(info.tournamentId)) {
@@ -398,7 +476,43 @@ const TournamentEntrySync = {
       }
     }
 
-    return byTournament;
+    return {
+      groupedMessages: byTournament,
+      cursorMs,
+      newestEmailTimestampMs,
+      canAdvanceCursor: threads.length < this.MAX_THREADS,
+    };
+  },
+
+  saveEmailSyncCursor(fetchResult) {
+    if (!fetchResult.canAdvanceCursor || fetchResult.newestEmailTimestampMs <= fetchResult.cursorMs) {
+      if (!fetchResult.canAdvanceCursor) {
+        Logger.log(`Gmail search reached the ${this.MAX_THREADS}-thread limit; keeping the previous email sync cursor.`);
+      }
+      return;
+    }
+    const sheet = this.getOrCreateSheet(this.SYNC_STATE_SHEET_NAME, ['State', 'Value']);
+    sheet.getRange(2, 1, 1, 2).setValues([
+      ['Last successfully processed email', new Date(fetchResult.newestEmailTimestampMs)],
+    ]);
+    sheet.getRange(2, 2).setNumberFormat('yyyy-mm-dd hh:mm:ss');
+    PropertiesService.getScriptProperties().deleteProperty(this.LEGACY_LAST_EMAIL_SYNC_PROPERTY_KEY);
+  },
+
+  getEmailSyncCursorMs() {
+    const stateSheet = this.spreadsheet.getSheetByName(this.SYNC_STATE_SHEET_NAME);
+    if (stateSheet && stateSheet.getLastRow() >= 2) {
+      const savedValue = stateSheet.getRange(2, 2).getValue();
+      const savedTime = savedValue instanceof Date
+        ? savedValue.getTime()
+        : new Date(savedValue).getTime();
+      if (Number.isFinite(savedTime) && savedTime > 0) return savedTime;
+    }
+
+    const legacyValue = Number(
+      PropertiesService.getScriptProperties().getProperty(this.LEGACY_LAST_EMAIL_SYNC_PROPERTY_KEY)
+    );
+    return Number.isFinite(legacyValue) && legacyValue > 0 ? legacyValue : 0;
   },
 
   /**
@@ -825,6 +939,637 @@ const TournamentEntrySync = {
     );
   },
 
+  normalizeVerificationText(value) {
+    return String(value || '')
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^a-z0-9]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  },
+
+  nameVerificationKeys(value) {
+    const fullName = String(value || '')
+      .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
+      .replace(/[,;]\s*[^,;]*\b(?:h?bk)\b[^,;]*$/i, '')
+      .replace(/[,;]\s*[^,;]*(?:badminton|förening|forening|klubb|club)[^,;]*$/i, '');
+    const commaIndex = fullName.indexOf(',');
+    const alternatives = [fullName];
+    if (commaIndex >= 0) {
+      alternatives.push(`${fullName.substring(commaIndex + 1)} ${fullName.substring(0, commaIndex)}`);
+    }
+
+    return Array.from(new Set(alternatives.map((alternative) =>
+      this.normalizeVerificationText(alternative)
+        .replace(/\b(mbk|hbk|bk|lugi|bhk|hmk|vsk|kfk|h28|tk|aura)\b/g, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+    ).filter(Boolean)));
+  },
+
+  nameVerificationKey(value) {
+    return this.nameVerificationKeys(value)[0] || '';
+  },
+
+  sameVerificationName(left, right) {
+    const leftKeys = this.nameVerificationKeys(left);
+    const rightKeys = this.nameVerificationKeys(right);
+    if (!leftKeys.length || !rightKeys.length) return false;
+
+    return leftKeys.some((leftKey) => rightKeys.some((rightKey) => {
+      if (leftKey === rightKey) return true;
+
+      const leftParts = leftKey.split(' ');
+      const rightParts = rightKey.split(' ');
+      return leftParts.length > 1 &&
+        rightParts.length > 1 &&
+        leftParts[0] === rightParts[0] &&
+        leftParts[leftParts.length - 1] === rightParts[rightParts.length - 1];
+    }));
+  },
+
+  isOpenPartner(value) {
+    const partner = this.normalizeVerificationText(value);
+    return /^(open|open partner|oppen|oppen partner|partner onskas|partner sokes|partner wanted|partner required)$/.test(partner);
+  },
+
+  isSkippedVerificationTournament(value) {
+    const tournamentKey = this.tournamentVerificationKey(value);
+    return this.SKIPPED_VERIFICATION_TOURNAMENTS.some((tournament) =>
+      tournamentKey.includes(this.tournamentVerificationKey(tournament))
+    );
+  },
+
+  tournamentVerificationKey(value) {
+    const tournamentName = String(value || '').replace(
+      /^\s*\d{4}-\d{1,2}-\d{1,2}(?:(?:-{1,2}\d{1,2})|(?:[_\s]*FROM-?\d{1,2}(?:[_\s]*TO(?:-?\d{1,2})?)?))?[_\s-]*/i,
+      ''
+    );
+    return this.normalizeVerificationText(tournamentName)
+      .split(' ')
+      .filter((token) =>
+        token &&
+        !/^\d{4}$/.test(token) &&
+        !/^u\d+$/.test(token) &&
+        !/^n\d+$/.test(token) &&
+        token !== 'uttagning'
+      )
+      .join(' ');
+  },
+
+  getSignupTournamentDates(value) {
+    const match = String(value || '').match(
+      /^\s*(\d{4})-(\d{1,2})-(\d{1,2})(?:[_\s]*FROM-?(\d{1,2}))?(?:[_\s]*TO(?:-?(\d{1,2}))?)?/i
+    );
+    if (!match) return null;
+
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const startDay = Number(match[3]);
+    const startDate = new Date(year, month - 1, startDay);
+    if (
+      startDate.getFullYear() !== year ||
+      startDate.getMonth() !== month - 1 ||
+      startDate.getDate() !== startDay
+    ) {
+      return null;
+    }
+
+    const endDay = Number(match[5] || match[4] || startDay);
+    if (endDay < 1 || endDay > 31) return null;
+    let endDate = new Date(year, month - 1, endDay);
+    if (endDate.getTime() < startDate.getTime()) {
+      endDate = new Date(year, month, endDay);
+    }
+
+    return { startDate, endDate };
+  },
+
+  parseSignupTimestamp(value) {
+    const match = String(value || '').trim().match(
+      /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T]+(\d{1,2})[.:](\d{1,2})[.:](\d{1,2}))?/
+    );
+    if (!match) return null;
+
+    return new Date(
+      Number(match[1]),
+      Number(match[2]) - 1,
+      Number(match[3]),
+      Number(match[4] || 0),
+      Number(match[5] || 0),
+      Number(match[6] || 0)
+    ).getTime();
+  },
+
+  isFutureSignupTournament(value, now) {
+    const dates = this.getSignupTournamentDates(value);
+    if (!dates) return false;
+
+    const today = now ? new Date(now) : new Date();
+    today.setHours(0, 0, 0, 0);
+    return dates.startDate.getTime() > today.getTime();
+  },
+
+  tournamentsMatch(signupTournament, confirmationTournament) {
+    const a = this.tournamentVerificationKey(signupTournament).split(' ').filter(Boolean);
+    const b = this.tournamentVerificationKey(confirmationTournament).split(' ').filter(Boolean);
+    if (!a.length || !b.length) return false;
+    if (Math.min(a.length, b.length) < 2) {
+      if (a.join(' ') === b.join(' ')) return true;
+      const singleToken = a.length === 1 ? a[0] : b[0];
+      const otherTokens = a.length === 1 ? b : a;
+      return otherTokens.includes(singleToken) &&
+        singleToken.length >= 8 &&
+        !/^(badminton|tournament|championship|international)$/.test(singleToken);
+    }
+
+    const aTokens = new Set(a);
+    const bTokens = new Set(b);
+    return a.every((token) => bTokens.has(token)) ||
+      b.every((token) => aTokens.has(token));
+  },
+
+  getVerificationHeaders(sheet) {
+    const lastColumn = sheet.getLastColumn();
+    const lastRow = sheet.getLastRow();
+    if (lastColumn < 1 || lastRow < 1) return null;
+
+    let fallback = null;
+    for (let row = 1; row <= Math.min(lastRow, 2); row++) {
+      const values = sheet.getRange(row, 1, 1, lastColumn).getDisplayValues()[0];
+      const headers = {};
+      values.forEach((value, index) => {
+        headers[this.normalizeVerificationText(value)] = index;
+      });
+
+      if (Object.keys(headers).some((header) => header)) {
+        fallback = { row, headers };
+      }
+
+      const hasTournament = headers.tavling !== undefined || headers.tournament !== undefined;
+      const hasName = headers.namn !== undefined || headers.name !== undefined;
+      if (hasTournament && hasName) {
+        return { row, headers };
+      }
+    }
+
+    return fallback;
+  },
+
+  getSignupVerificationRows() {
+    const rows = [];
+    const tournamentHeader = 'tavling';
+    const nameHeader = 'namn';
+    const withdrawalHeader = 'avanmalan';
+    const signupSpreadsheet = SpreadsheetApp.openById(this.SIGNUP_SPREADSHEET_ID);
+    const availableSheets = signupSpreadsheet.getSheets();
+    const sheetNames = availableSheets.map((sheet) => sheet.getName());
+    const foundSheetNames = [];
+    const matchedSheetNames = [];
+    let skippedPastTournaments = 0;
+    let skippedUnparseableTournaments = 0;
+    let skippedUnlistedTournaments = 0;
+    let skippedUnsupportedTournaments = 0;
+
+    this.SIGNUP_SHEET_NAMES.forEach((sheetName) => {
+      const normalizedSheetName = this.normalizeVerificationText(sheetName);
+      const sheet = availableSheets.find((candidate) =>
+        this.normalizeVerificationText(candidate.getName()) === normalizedSheetName
+      );
+      if (!sheet) {
+        Logger.log(
+          `Signup tab "${sheetName}" was not found. Available tabs: ${sheetNames.join(', ') || '(none)'}.`
+        );
+        return;
+      }
+
+      foundSheetNames.push(sheet.getName());
+      const lastRow = sheet.getLastRow();
+      if (lastRow < 1) return;
+
+      const headerInfo = this.getVerificationHeaders(sheet);
+      if (!headerInfo) return;
+      const headers = headerInfo.headers;
+
+      const findHeaderIndex = (headerNames) => {
+        for (let i = 0; i < headerNames.length; i++) {
+          const index = headers[this.normalizeVerificationText(headerNames[i])];
+          if (index !== undefined) return index;
+        }
+        return undefined;
+      };
+      const tournamentIndex = findHeaderIndex([tournamentHeader, 'tournament']);
+      const nameIndex = findHeaderIndex([nameHeader, 'name']);
+      if (tournamentIndex === undefined || nameIndex === undefined) {
+        Logger.log(
+          `Signup tab "${sheet.getName()}" is missing a recognized tournament/name header. ` +
+          `Headers found: ${Object.keys(headers).filter(Boolean).join(', ') || '(none)'}.`
+        );
+        return;
+      }
+      matchedSheetNames.push(sheet.getName());
+      if (lastRow <= headerInfo.row) return;
+
+      const lastColumn = Math.max(sheet.getLastColumn(), nameIndex + 1);
+      const firstDataRow = headerInfo.row + 1;
+      const values = sheet
+        .getRange(firstDataRow, 1, lastRow - headerInfo.row, lastColumn)
+        .getDisplayValues();
+      const singlesIndex = findHeaderIndex(['valj singelklass']);
+      const doublesIndex = findHeaderIndex([
+        'valj dubbelklass hd eller dd',
+        'valj dubbelklass',
+      ]);
+      const mixedIndex = findHeaderIndex([
+        'valj mixedklass md',
+        'valj mixedklass mx',
+        'valj mixedklass',
+      ]);
+      const partnerIndex = findHeaderIndex(['dubbelpartner']);
+      const mixedPartnerIndex = findHeaderIndex(['mixedpartner']);
+      const timestampIndex = findHeaderIndex(['tidstampel', 'timestamp']);
+      const cellValue = (row, index) => index === undefined ? '' : String(row[index] || '').trim();
+
+      values.forEach((row) => {
+        const tournament = String(row[tournamentIndex] || '').trim();
+        const name = String(row[nameIndex] || '').trim();
+        if (!tournament || !name) return;
+
+        if (this.normalizeVerificationText(tournament).includes('finns ej med i listan')) {
+          skippedUnlistedTournaments++;
+          return;
+        }
+        if (this.isSkippedVerificationTournament(tournament)) {
+          skippedUnsupportedTournaments++;
+          return;
+        }
+        if (!this.getSignupTournamentDates(tournament)) {
+          skippedUnparseableTournaments++;
+          return;
+        }
+        if (!this.isFutureSignupTournament(tournament)) {
+          skippedPastTournaments++;
+          return;
+        }
+
+        const withdrawalIndex = findHeaderIndex([withdrawalHeader]);
+        const withdrawn = withdrawalIndex !== undefined &&
+          /^(ja|yes|true|1|avanmald|avanmalen)$/i.test(String(row[withdrawalIndex] || '').trim());
+
+        rows.push({
+          sheetName: sheet.getName(),
+          tournament,
+          name,
+          withdrawn,
+          singlesClass: cellValue(row, singlesIndex),
+          doublesClass: cellValue(row, doublesIndex),
+          doublesPartner: cellValue(row, partnerIndex),
+          mixedClass: cellValue(row, mixedIndex),
+          mixedPartner: cellValue(row, mixedPartnerIndex),
+          signupTimestampMs: this.parseSignupTimestamp(cellValue(row, timestampIndex)),
+        });
+      });
+    });
+
+    if (matchedSheetNames.length === 0) {
+      throw new Error(
+        `No signup tabs with "Tävling" and "Namn" headers found in spreadsheet ${this.SIGNUP_SPREADSHEET_ID}. ` +
+        `Scanned tabs: ${sheetNames.join(', ') || '(none)'}.`
+      );
+    }
+
+    Logger.log(
+      `Found ${foundSheetNames.length}/${this.SIGNUP_SHEET_NAMES.length} requested signup tab(s): ` +
+      `${foundSheetNames.join(', ') || '(none)'}. Read signup data from ${matchedSheetNames.length} tab(s): ` +
+      `${matchedSheetNames.join(', ')}; ` +
+      `${rows.length} future form row(s), skipped ${skippedPastTournaments} past/ongoing row(s) ` +
+      `${skippedUnlistedTournaments} unlisted-tournament row(s), ${skippedUnsupportedTournaments} ` +
+      `unsupported-tournament row(s), and ${skippedUnparseableTournaments} ` +
+      `row(s) with unrecognized tournament dates.`
+    );
+    return rows;
+  },
+
+  keepLatestSignupRows(signupRows) {
+    const latestByPlayerAndTournament = new Map();
+
+    signupRows.forEach((signup, index) => {
+      const dates = this.getSignupTournamentDates(signup.tournament);
+      const dateKey = dates
+        ? `${dates.startDate.getFullYear()}-${dates.startDate.getMonth() + 1}-${dates.startDate.getDate()}`
+        : '';
+      const tournamentKey = this.tournamentVerificationKey(signup.tournament);
+      const playerKey = this.nameVerificationKeys(signup.name).sort().join('|');
+      const key = `${dateKey}|${tournamentKey}|${playerKey}`;
+      const timestamp = signup.signupTimestampMs;
+      const previous = latestByPlayerAndTournament.get(key);
+
+      if (
+        !previous ||
+        (timestamp !== null && timestamp !== undefined &&
+          (previous.timestamp === null || previous.timestamp === undefined || timestamp >= previous.timestamp)) ||
+        ((timestamp === null || timestamp === undefined) &&
+          (previous.timestamp === null || previous.timestamp === undefined) &&
+          index > previous.index)
+      ) {
+        latestByPlayerAndTournament.set(key, { signup, timestamp, index });
+      }
+    });
+
+    return Array.from(latestByPlayerAndTournament.values()).map((entry) => entry.signup);
+  },
+
+  getConfirmationVerificationRows() {
+    const sheet = this.spreadsheet.getSheetByName(this.SHEET_NAME);
+    if (!sheet || sheet.getLastRow() < 2) return [];
+
+    return sheet
+      .getRange(2, 1, sheet.getLastRow() - 1, 18)
+      .getDisplayValues()
+      .filter((row) => row[1])
+      .map((row) => ({
+        tournament: row[1],
+        withdrawn: String(row[3]).toUpperCase() === 'TRUE',
+        klass: row[4],
+        player1: row[5],
+        license1: row[6],
+        player2: row[9],
+        license2: row[10],
+        requestStatus: row[13],
+        removedOn: row[14],
+      }));
+  },
+
+  classGradeMatches(requestedClass, confirmedClass) {
+    const requested = this.normalizeVerificationText(requestedClass);
+    const confirmed = this.normalizeVerificationText(confirmedClass);
+    if (!requested) return true;
+
+    const juniorClassMatch = requested.match(/\bu(\d{1,2})\s*n\s*(\d+)\b/i) ||
+      requested.match(/\bu(\d{1,2})n(\d+)\b/i);
+    if (juniorClassMatch) {
+      const age = juniorClassMatch[1];
+      const requestedLevel = Number(juniorClassMatch[2]);
+      if (!new RegExp(`\\bu${age}\\b`, 'i').test(confirmed)) return false;
+
+      const confirmedLevelMatch = confirmed.match(/\b(?:niva|level)\s*(\d+)\b|\bn(\d+)\b/i);
+      if (!confirmedLevelMatch) return true;
+
+      const confirmedLevel = Number(confirmedLevelMatch[1] || confirmedLevelMatch[2]);
+      return requestedLevel === confirmedLevel;
+    }
+
+    const requestedMatch = requested.match(/\b([abcde])\b/i);
+    if (!requestedMatch) return confirmed.includes(requested);
+
+    return confirmed.match(new RegExp(`\\b${requestedMatch[1]}\\b`, 'i')) !== null;
+  },
+
+  findConfirmationEntry(signup, confirmationRows, type) {
+    const tournamentRows = confirmationRows.filter((row) =>
+      this.tournamentsMatch(signup.tournament, row.tournament)
+    );
+
+    let candidates = tournamentRows;
+    if (type === 'singles') {
+      candidates = tournamentRows.filter((row) => {
+        const confirmedClass = this.normalizeVerificationText(row.klass);
+        return !/\b(hd|dd|md)\b/.test(confirmedClass);
+      });
+    } else if (type === 'doubles') {
+      candidates = tournamentRows.filter((row) =>
+        /\b(hd|dd)\b/.test(this.normalizeVerificationText(row.klass))
+      );
+    } else if (type === 'mixed') {
+      candidates = tournamentRows.filter((row) =>
+        /\b(md)\b/.test(this.normalizeVerificationText(row.klass))
+      );
+    }
+
+    if (type === 'singles') {
+      return candidates.find((row) => {
+        return this.sameVerificationName(row.player1, signup.name) &&
+          this.classGradeMatches(signup.singlesClass, row.klass);
+      }) || candidates.find((row) => this.sameVerificationName(row.player1, signup.name));
+    }
+
+    const partner = type === 'doubles' ? signup.doublesPartner : signup.mixedPartner;
+    if (!partner) return null;
+
+    if (this.isOpenPartner(partner)) {
+      const isRequestedOpenPair = (row) => {
+        const playerOneMatches = this.sameVerificationName(row.player1, signup.name);
+        const playerTwoMatches = this.sameVerificationName(row.player2, signup.name);
+        const placeholderPartner =
+          (playerOneMatches && this.isOpenPartner(row.player2)) ||
+          (playerTwoMatches && this.isOpenPartner(row.player1)) ||
+          ((playerOneMatches || playerTwoMatches) && this.isOpenPartner(row.requestStatus));
+        return placeholderPartner;
+      };
+      const requestedClass = type === 'doubles' ? signup.doublesClass : signup.mixedClass;
+      return candidates.find((row) =>
+        isRequestedOpenPair(row) && this.classGradeMatches(requestedClass, row.klass)
+      ) || candidates.find(isRequestedOpenPair) || null;
+    }
+
+    return candidates.find((row) => {
+      const pairMatches =
+        (this.sameVerificationName(row.player1, signup.name) &&
+          this.sameVerificationName(row.player2, partner)) ||
+        (this.sameVerificationName(row.player1, partner) &&
+          this.sameVerificationName(row.player2, signup.name));
+      const requestedClass = type === 'doubles' ? signup.doublesClass : signup.mixedClass;
+      return pairMatches && this.classGradeMatches(requestedClass, row.klass);
+    }) || candidates.find((row) => {
+      return (this.sameVerificationName(row.player1, signup.name) &&
+        this.sameVerificationName(row.player2, partner)) ||
+        (this.sameVerificationName(row.player1, partner) &&
+          this.sameVerificationName(row.player2, signup.name));
+    }) || null;
+  },
+
+  verifyRegistrationEntries() {
+    const headers = [
+      'Tournament',
+      'Signup Sheet',
+      'Request Type',
+      'Requested Class',
+      'Player',
+      'Partner',
+      'Signup Withdrawn',
+      'Confirmation Status',
+      'Confirmed Class',
+      'Confirmed Entry',
+      'Verification Notes',
+      'Verified On',
+      'Registration Timestamp',
+    ];
+
+    const sheet = this.getOrCreateSheet(this.VERIFICATION_SHEET_NAME, headers);
+    const allSignupRows = this.getSignupVerificationRows();
+    const signupRows = this.keepLatestSignupRows(allSignupRows);
+    const confirmationRows = this.getConfirmationVerificationRows();
+    const verificationRows = [];
+    const seen = new Set();
+    Logger.log(
+      `Using latest signup per player/tournament; superseded ${allSignupRows.length - signupRows.length} older response(s).`
+    );
+
+    signupRows.forEach((signup) => {
+      const requests = [];
+      if (signup.singlesClass) {
+        requests.push({
+          type: 'Singles',
+          key: 'singles',
+          klass: signup.singlesClass,
+          partner: '',
+        });
+      }
+      if (signup.doublesClass && signup.doublesPartner) {
+        requests.push({
+          type: 'Doubles',
+          key: 'doubles',
+          klass: signup.doublesClass,
+          partner: signup.doublesPartner,
+        });
+      }
+      if (signup.mixedClass && signup.mixedPartner) {
+        requests.push({
+          type: 'Mixed',
+          key: 'mixed',
+          klass: signup.mixedClass,
+          partner: signup.mixedPartner,
+        });
+      }
+
+      requests.forEach((request) => {
+        const key = [
+          signup.tournament,
+          signup.sheetName,
+          signup.name,
+          request.type,
+          request.partner,
+        ].join('|');
+        if (seen.has(key)) return;
+        seen.add(key);
+
+        const match = this.findConfirmationEntry(signup, confirmationRows, request.key);
+        let status = 'Missing';
+        let confirmedClass = '';
+        let confirmedEntry = '';
+        let notes = 'No matching entry found in Badminton Sweden confirmation.';
+
+        if (match) {
+          confirmedClass = match.klass;
+          confirmedEntry = [match.player1, match.player2].filter(Boolean).join(' / ');
+          if (signup.withdrawn || match.withdrawn) {
+            status = 'Withdrawn';
+            notes = 'The entry is marked withdrawn.';
+          } else {
+            status = 'Confirmed';
+            notes = 'Entry found in the latest confirmation snapshot.';
+            if (!this.classGradeMatches(request.klass, match.klass)) {
+              status = 'Class mismatch';
+              notes = `Requested ${request.klass}, confirmed ${match.klass}.`;
+            }
+          }
+        }
+
+        verificationRows.push([
+          signup.tournament,
+          signup.sheetName,
+          request.type,
+          request.klass,
+          signup.name,
+          request.partner,
+          signup.withdrawn ? 'TRUE' : 'FALSE',
+          status,
+          confirmedClass,
+          confirmedEntry,
+          notes,
+          new Date(),
+          signup.signupTimestampMs === null || signup.signupTimestampMs === undefined
+            ? ''
+            : new Date(signup.signupTimestampMs),
+        ]);
+      });
+    });
+
+    verificationRows.sort((a, b) => (
+      String(a[0]).localeCompare(String(b[0])) ||
+      String(a[4]).localeCompare(String(b[4])) ||
+      String(a[2]).localeCompare(String(b[2]))
+    ));
+
+    const lastRow = sheet.getLastRow();
+    if (lastRow > 1) {
+      sheet.getRange(2, 1, lastRow - 1, Math.max(sheet.getLastColumn(), headers.length)).clearContent();
+    }
+    sheet.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold');
+    sheet.setFrozenRows(1);
+
+    if (verificationRows.length > 0) {
+      sheet.getRange(2, 1, verificationRows.length, headers.length).setValues(verificationRows);
+      sheet.getRange(2, 13, verificationRows.length, 1).setNumberFormat('yyyy-mm-dd hh:mm:ss');
+    }
+
+    Logger.log(
+      `Verified ${verificationRows.length} signup entry/partner request(s) against ${confirmationRows.length} confirmation row(s).`
+    );
+  },
+
+  getPublicRegistrationVerificationResults() {
+    const sheet = this.spreadsheet.getSheetByName(this.VERIFICATION_SHEET_NAME);
+    if (!sheet || sheet.getLastRow() < 2) return { entries: [] };
+
+    const values = sheet
+      .getRange(2, 1, sheet.getLastRow() - 1, 13)
+      .getDisplayValues()
+      .filter((row) => row[0]);
+
+    return {
+      entries: values.map((row) => ({
+        tournament: row[0],
+        requestType: row[2],
+        requestedClass: row[3],
+        player: row[4],
+        partner: row[5],
+        status: row[7],
+        confirmedClass: row[8],
+        confirmedEntry: row[9],
+        notes: row[10],
+        verifiedOn: row[11],
+        registrationTimestamp: row[12],
+      })),
+    };
+  },
+
+  getPublicRegistrationTimestamp(confirmationEntry, verificationEntries) {
+    const confirmedClass = this.normalizeVerificationText(confirmationEntry.klass);
+    const requestType = /\b(md)\b/.test(confirmedClass)
+      ? 'Mixed'
+      : (/\b(hd|dd)\b/.test(confirmedClass) ? 'Doubles' : 'Singles');
+    const typeKey = requestType.toLowerCase();
+
+    const match = verificationEntries.find((verification) => {
+      if (verification.requestType !== requestType) return false;
+
+      const signup = {
+        tournament: verification.tournament,
+        name: verification.player,
+        singlesClass: requestType === 'Singles' ? verification.requestedClass : '',
+        doublesClass: requestType === 'Doubles' ? verification.requestedClass : '',
+        doublesPartner: requestType === 'Doubles' ? verification.partner : '',
+        mixedClass: requestType === 'Mixed' ? verification.requestedClass : '',
+        mixedPartner: requestType === 'Mixed' ? verification.partner : '',
+      };
+      return this.findConfirmationEntry(signup, [confirmationEntry], typeKey) !== null;
+    });
+
+    return match ? match.registrationTimestamp : '';
+  },
+
   getExistingTimestampMap(sheetValues, idColIndex, timestampColIndex) {
     const map = new Map();
     for (let i = 1; i < sheetValues.length; i++) {
@@ -884,7 +1629,7 @@ const TournamentEntrySync = {
 // 3. WEB APP ENDPOINTS (Cached + Single-Trip Injection)
 // =========================================================
 
-const PUBLIC_ENTRIES_CACHE_KEY = 'public_tournament_entries_v2';
+const PUBLIC_ENTRIES_CACHE_KEY = 'public_tournament_entries_v3';
 const PUBLIC_ENTRIES_CACHE_TTL = 21600; // 6 hours
 
 /**
@@ -894,7 +1639,9 @@ const PUBLIC_ENTRIES_CACHE_TTL = 21600; // 6 hours
 function doGet() {
   const template = HtmlService.createTemplateFromFile('Index');
   const initialPayload = getPublicTournamentEntries(false);
+  const initialVerification = TournamentEntrySync.getPublicRegistrationVerificationResults();
   template.initialDataJson = JSON.stringify(initialPayload).replace(/</g, '\\u003c');
+  template.initialVerificationJson = JSON.stringify(initialVerification).replace(/</g, '\\u003c');
 
   return template
     .evaluate()
@@ -927,6 +1674,9 @@ function getPublicTournamentEntries(forceRefresh) {
 
   const values = sheet.getRange(2, 1, lastRow - 1, 18).getDisplayValues();
   const entries = [];
+  const verificationEntries = TournamentEntrySync
+    .getPublicRegistrationVerificationResults()
+    .entries;
   let latestSync = '';
 
   // Column indices (0-based):
@@ -942,15 +1692,26 @@ function getPublicTournamentEntries(forceRefresh) {
       latestSync = emailTs;
     }
 
+    const publicEntry = {
+      tournament: row[1],
+      klass: row[4],
+      player1: row[5],
+      player2: row[9],
+      requestStatus: row[13],
+      withdrawn: String(row[3]).toUpperCase() === 'TRUE',
+    };
+
     entries.push({
       tournamentName: row[1],
       tournamentDate: row[2],
-      withdrawn: String(row[3]).toUpperCase() === 'TRUE',
+      withdrawn: publicEntry.withdrawn,
       klass: row[4],
       player1: row[5],
       player2: row[9],
       status: row[13],
       removedOn: row[14],
+      registrationTimestamp: TournamentEntrySync
+        .getPublicRegistrationTimestamp(publicEntry, verificationEntries),
     });
   }
 
@@ -969,8 +1730,8 @@ function getPublicTournamentEntries(forceRefresh) {
 }
 
 /**
- * Triggered by the Web App "Synka & uppdatera" button.
- * Runs Gmail confirmation sync, rebuilds the cache, and returns fresh rows.
+ * Triggered by the Web App "Synka & verifiera" button.
+ * Runs Gmail confirmation sync and signup verification, then returns both results.
  */
 function syncAndGetTournamentEntries() {
   const lock = LockService.getScriptLock();
@@ -981,7 +1742,10 @@ function syncAndGetTournamentEntries() {
   try {
     TournamentEntrySync.run();
     SpreadsheetApp.flush();
-    return getPublicTournamentEntries(true);
+    return {
+      verification: TournamentEntrySync.getPublicRegistrationVerificationResults(),
+      tournamentEntries: getPublicTournamentEntries(true),
+    };
   } finally {
     lock.releaseLock();
   }
