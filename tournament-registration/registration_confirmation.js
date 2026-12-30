@@ -957,6 +957,7 @@ const TournamentEntrySync = {
     const commaIndex = fullName.indexOf(',');
     const alternatives = [fullName];
     if (commaIndex >= 0) {
+      alternatives.push(fullName.substring(0, commaIndex));
       alternatives.push(`${fullName.substring(commaIndex + 1)} ${fullName.substring(0, commaIndex)}`);
     }
 
