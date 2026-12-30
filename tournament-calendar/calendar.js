@@ -1,3 +1,10 @@
+const md5 = (key = '') => {
+  const code = key.toLowerCase().replace(/\s/g, '');
+  return Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, key)
+    .map((char) => (char + 256).toString(16).slice(-2))
+    .join('');
+};
+
 var countryMap = new Map([
   ["SE", "Sweden"],
   ["DK", "Denmark"],
