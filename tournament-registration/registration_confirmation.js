@@ -1118,12 +1118,118 @@ const TournamentEntrySync = {
     return fallback;
   },
 
+  columnLetter(index) {
+    let number = index + 1;
+    let letters = '';
+    while (number > 0) {
+      const remainder = (number - 1) % 26;
+      letters = String.fromCharCode(65 + remainder) + letters;
+      number = Math.floor((number - 1) / 26);
+    }
+    return letters;
+  },
+
+  /**
+   * Returns Map<sheetName, Map<A1, commentText>> for threaded cell comments in the signup spreadsheet.
+   * The Drive Comments API does not expose which Sheets cell a comment belongs to, so the spreadsheet
+   * is exported as XLSX and the comment XML (which contains A1 refs) is parsed instead.
+   */
+  getSignupCellComments() {
+    const commentsBySheet = new Map();
+    try {
+      // DriveApp.getFileById() - referenced so Apps Script requests the Drive scope needed by the export URL.
+      const response = UrlFetchApp.fetch(
+        `https://docs.google.com/spreadsheets/d/${this.SIGNUP_SPREADSHEET_ID}/export?format=xlsx`,
+        {
+          headers: { Authorization: `Bearer ${ScriptApp.getOAuthToken()}` },
+          muteHttpExceptions: true,
+        }
+      );
+      if (response.getResponseCode() !== 200) {
+        throw new Error(`XLSX export returned HTTP ${response.getResponseCode()}`);
+      }
+
+      const files = new Map();
+      Utilities.unzip(response.getBlob().setContentType('application/zip'))
+        .forEach((blob) => files.set(blob.getName(), blob));
+
+      const readXml = (path) => {
+        const blob = files.get(path);
+        return blob ? XmlService.parse(blob.getDataAsString('UTF-8')).getRootElement() : null;
+      };
+      const resolvePath = (baseDir, target) => {
+        if (target.startsWith('/')) return target.slice(1);
+        const parts = baseDir.split('/').filter(Boolean);
+        target.split('/').forEach((part) => {
+          if (part === '..') parts.pop();
+          else if (part && part !== '.') parts.push(part);
+        });
+        return parts.join('/');
+      };
+      const readRelationships = (partPath) => {
+        const slash = partPath.lastIndexOf('/');
+        const dir = slash >= 0 ? partPath.slice(0, slash) : '';
+        const root = readXml(`${dir ? `${dir}/` : ''}_rels/${partPath.slice(slash + 1)}.rels`);
+        if (!root) return [];
+        return root.getChildren().map((rel) => ({
+          id: rel.getAttribute('Id').getValue(),
+          type: rel.getAttribute('Type').getValue(),
+          target: resolvePath(dir, rel.getAttribute('Target').getValue()),
+        }));
+      };
+      const collectRefElements = (element, result) => {
+        if (element.getAttribute('ref')) result.push(element);
+        element.getChildren().forEach((child) => collectRefElements(child, result));
+        return result;
+      };
+
+      const workbook = readXml('xl/workbook.xml');
+      if (!workbook) throw new Error('xl/workbook.xml missing from XLSX export');
+      const workbookRels = new Map(readRelationships('xl/workbook.xml').map((rel) => [rel.id, rel]));
+      const relNs = XmlService.getNamespace(
+        'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
+      );
+      const sheetsElement = workbook.getChild('sheets', workbook.getNamespace());
+      if (!sheetsElement) return commentsBySheet;
+
+      sheetsElement.getChildren().forEach((sheetElement) => {
+        const relIdAttribute = sheetElement.getAttribute('id', relNs);
+        const sheetRel = relIdAttribute && workbookRels.get(relIdAttribute.getValue());
+        if (!sheetRel) return;
+
+        const sheetRels = readRelationships(sheetRel.target);
+        const threaded = sheetRels.filter((rel) => /threadedcomment/i.test(rel.type));
+        const legacy = sheetRels.filter((rel) => /\/comments$/i.test(rel.type));
+        const commentParts = threaded.length > 0 ? threaded : legacy;
+        if (commentParts.length === 0) return;
+
+        const cellComments = new Map();
+        commentParts.forEach((part) => {
+          const root = readXml(part.target);
+          if (!root) return;
+          collectRefElements(root, []).forEach((element) => {
+            const ref = element.getAttribute('ref').getValue().replace(/\$/g, '').toUpperCase();
+            const text = element.getValue().replace(/\s+/g, ' ').trim();
+            if (!text) return;
+            const existing = cellComments.get(ref);
+            cellComments.set(ref, existing ? `${existing} | ${text}` : text);
+          });
+        });
+        commentsBySheet.set(sheetElement.getAttribute('name').getValue(), cellComments);
+      });
+    } catch (error) {
+      Logger.log(`Could not read signup cell comments; continuing without them. ${error.message}`);
+    }
+    return commentsBySheet;
+  },
+
   getSignupVerificationRows() {
     const rows = [];
     const tournamentHeader = 'tavling';
     const nameHeader = 'namn';
     const withdrawalHeader = 'avanmalan';
     const signupSpreadsheet = SpreadsheetApp.openById(this.SIGNUP_SPREADSHEET_ID);
+    const signupCellComments = this.getSignupCellComments();
     const availableSheets = signupSpreadsheet.getSheets();
     const sheetNames = availableSheets.map((sheet) => sheet.getName());
     const foundSheetNames = [];
@@ -1191,8 +1297,13 @@ const TournamentEntrySync = {
       const mixedPartnerIndex = findHeaderIndex(['mixedpartner']);
       const timestampIndex = findHeaderIndex(['tidstampel', 'timestamp']);
       const cellValue = (row, index) => index === undefined ? '' : String(row[index] || '').trim();
+      const sheetComments = signupCellComments.get(sheet.getName()) || new Map();
+      const cellComment = (sheetRow, index) => index === undefined
+        ? ''
+        : sheetComments.get(`${this.columnLetter(index)}${sheetRow}`) || '';
 
-      values.forEach((row) => {
+      values.forEach((row, rowOffset) => {
+        const sheetRow = firstDataRow + rowOffset;
         const tournament = String(row[tournamentIndex] || '').trim();
         const name = String(row[nameIndex] || '').trim();
         if (!tournament || !name) return;
@@ -1224,9 +1335,12 @@ const TournamentEntrySync = {
           name,
           withdrawn,
           singlesClass: cellValue(row, singlesIndex),
+          singlesComment: cellComment(sheetRow, singlesIndex),
           doublesClass: cellValue(row, doublesIndex),
+          doublesComment: cellComment(sheetRow, doublesIndex),
           doublesPartner: cellValue(row, partnerIndex),
           mixedClass: cellValue(row, mixedIndex),
+          mixedComment: cellComment(sheetRow, mixedIndex),
           mixedPartner: cellValue(row, mixedPartnerIndex),
           signupTimestampMs: this.parseSignupTimestamp(cellValue(row, timestampIndex)),
         });
@@ -1425,6 +1539,7 @@ const TournamentEntrySync = {
           key: 'singles',
           klass: signup.singlesClass,
           partner: '',
+          comment: signup.singlesComment,
         });
       }
       if (signup.doublesClass && signup.doublesPartner) {
@@ -1433,6 +1548,7 @@ const TournamentEntrySync = {
           key: 'doubles',
           klass: signup.doublesClass,
           partner: signup.doublesPartner,
+          comment: signup.doublesComment,
         });
       }
       if (signup.mixedClass && signup.mixedPartner) {
@@ -1441,6 +1557,7 @@ const TournamentEntrySync = {
           key: 'mixed',
           klass: signup.mixedClass,
           partner: signup.mixedPartner,
+          comment: signup.mixedComment,
         });
       }
 
@@ -1475,6 +1592,8 @@ const TournamentEntrySync = {
               notes = `Requested ${request.klass}, confirmed ${match.klass}.`;
             }
           }
+        } else if (request.comment) {
+          notes = `${notes} Comment: ${request.comment}`;
         }
 
         verificationRows.push([
